@@ -40,7 +40,7 @@ struct MemoryStatistics {
 
 namespace sqlito
 {
-using MemoryPool = SharedPoolAllocator<VirtualMemoryAllocator>;
+using MemoryUpstream = Arc<VirtualMemoryAllocator>;
 struct MemoryState;
 struct MemoryRegistry {
     MemoryState*              active {};
@@ -50,13 +50,20 @@ Mutex<MemoryRegistry> memory_registry;
 Atomic<MemoryState*>  memory_target { nullptr };
 
 struct MemoryState {
-    MemoryPool          pool;
+    MemoryUpstream      upstream;
+    SharedPoolAllocator pool;
     sqlite3_mem_methods previous {};
     usize               leases {};
     usize               control_bytes, control_layout_bytes;
     Atomic<usize>       moved_reallocations {}, copied_bytes {};
-    explicit MemoryState(MemoryPool value, usize mapped, usize layout)
-        : pool(rstd::move(value)), control_bytes(mapped), control_layout_bytes(layout) {}
+    explicit MemoryState(MemoryUpstream      source,
+                         SharedPoolAllocator value,
+                         usize               mapped,
+                         usize               layout)
+        : upstream(rstd::move(source)),
+          pool(rstd::move(value)),
+          control_bytes(mapped),
+          control_layout_bytes(layout) {}
     auto shutdown(MemoryRegistry& registry) noexcept -> int {
         if (registry.active != this) return SQLITE_OK;
         int code = sqlite3_shutdown();
@@ -209,20 +216,27 @@ public:
             return Err(error(ErrorKind::Input, "invalid SQLite pool options"_str));
         auto control                  = VirtualMemoryAllocator {};
         options.pool.slab_granularity = options.pool.slab_granularity.max(control.page_size());
-        auto control_layout           = MemoryPool::control_layout<VirtualMemoryAllocator>();
+        auto control_layout =
+            SharedPoolAllocator::control_layout<VirtualMemoryAllocator, MemoryUpstream>();
         if (control_layout.is_none())
             return Err(error(ErrorKind::Range, "invalid SQLite pool control layout"_str));
         auto control_bytes = control.allocation_size(*control_layout);
         if (control_bytes.is_none())
             return Err(error(ErrorKind::Range, "invalid SQLite pool control mapping"_str));
+        auto upstream = MemoryUpstream::try_make(VirtualMemoryAllocator {});
+        if (upstream.is_err())
+            return Err(Error::from(ErrorKind::Database,
+                                   SQLITE_NOMEM,
+                                   String::make("cannot allocate SQLite pool upstream"_str)));
+        auto source = rstd::move(upstream).unwrap();
         auto pool =
-            MemoryPool::try_make_in(rstd::move(control), options.pool, VirtualMemoryAllocator {});
+            SharedPoolAllocator::try_make_in(rstd::move(control), options.pool, source.clone());
         if (pool.is_err())
             return Err(Error::from(ErrorKind::Database,
                                    SQLITE_NOMEM,
                                    String::make("cannot allocate SQLite memory pool"_str)));
         auto state = Arc<MemoryState>::try_make(
-            rstd::move(pool).unwrap(), *control_bytes, control_layout->size());
+            rstd::move(source), rstd::move(pool).unwrap(), *control_bytes, control_layout->size());
         if (state.is_err())
             return Err(Error::from(ErrorKind::Database,
                                    SQLITE_NOMEM,
@@ -257,13 +271,13 @@ public:
         return Ok(empty {});
     }
     auto snapshot() const -> MemoryStatistics {
-        auto pool         = state_->pool.snapshot();
-        auto owner_layout = Arc<MemoryState>::allocation_layout_in<::alloc::Global>();
-        return { pool.pool,
-                 pool.upstream,
+        auto owner_layout    = Arc<MemoryState>::allocation_layout_in<::alloc::Global>();
+        auto upstream_layout = MemoryUpstream::allocation_layout_in<::alloc::Global>();
+        return { state_->pool.statistics(),
+                 state_->upstream->statistics(),
                  state_->control_bytes,
                  state_->control_layout_bytes,
-                 owner_layout->size(),
+                 owner_layout->size() + upstream_layout->size(),
                  { state_->moved_reallocations.load(Ordering::Relaxed),
                    state_->copied_bytes.load(Ordering::Relaxed) } };
     }
