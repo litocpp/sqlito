@@ -222,9 +222,13 @@ auto error(ErrorKind kind, ref<str> message) -> Error {
     return Error::from(kind, 0, String::make(message));
 }
 auto database_error(sqlite3* db, int code) -> Error {
-    auto bytes =
-        rstd::ffi::CStr::from_ptr(db ? sqlite3_errmsg(db) : sqlite3_errstr(code)).to_bytes();
-    auto text = rstd::str_::from_utf8(bytes);
+    auto text = [&] {
+        [[unsafe]] {
+            auto message =
+                rstd::ffi::CStr::from_ptr(db ? sqlite3_errmsg(db) : sqlite3_errstr(code));
+            return message.to_str();
+        }
+    }();
     return Error::from((code & 255) == SQLITE_INTERRUPT ? ErrorKind::Cancelled
                                                         : ErrorKind::Database,
                        code,

@@ -2,7 +2,6 @@ module;
 #include <sqlite3.h>
 #include <rstd/macro.hpp>
 #include <climits>
-#include <cstring>
 module sqlito;
 import :connection;
 import :error;
@@ -15,20 +14,53 @@ using Ordering   = rstd::sync::atomic::Ordering;
 
 namespace sqlito
 {
-auto terminated(ref<str> input) -> Result<Vec<u8>, Error> {
-    for (auto byte : input.as_bytes())
+auto terminated(ref<str> input) -> Result<Vec<char>, Error> {
+    auto bytes = Vec<char>::with_capacity(input.len() + usize(1));
+    for (auto byte : input.as_bytes()) {
         if (byte == u8()) return Err(error(ErrorKind::Input, "embedded NUL"_str));
-    auto bytes = Vec<u8>::from(input.as_bytes());
-    bytes.push(u8());
+        bytes.push(static_cast<char>(byte.to_primitive()));
+    }
+    bytes.push('\0');
     return Ok(rstd::move(bytes));
 }
+
+auto sqlite_text(slice<u8> bytes) noexcept -> const char* {
+    if (bytes.is_empty()) return "";
+    [[unsafe]] { return reinterpret_cast<const char*>(bytes.as_raw_ptr()); }
+}
+auto sqlite_bytes(const void* pointer, usize length) noexcept -> slice<u8> {
+    if (length == usize()) return {};
+    [[unsafe]] {
+        return slice<u8>::from_raw_parts(static_cast<const rstd::byte*>(pointer), length);
+    }
+}
+auto sqlite_transient() noexcept -> sqlite3_destructor_type {
+    // SQLite treats this sentinel as a request to copy the supplied bytes.
+    [[unsafe]] { return SQLITE_TRANSIENT; }
+}
+auto sqlite_tail_offset(const char* input, const char* tail) noexcept -> usize {
+    // Successful prepare returns a tail within the supplied NUL-terminated input.
+    [[unsafe]] { return usize(static_cast<rstd::size_t>(tail - input)); }
+}
+
+using alloc::boxed::Box;
+template<class T>
+auto sqlite_context(void* raw) noexcept -> T& {
+    // SQLite gives each callback the pointer installed at registration.
+    [[unsafe]] { return *static_cast<T*>(raw); }
+}
+template<class T>
+void delete_sqlite_context(void* raw) noexcept {
+    [[unsafe]] { (void)Box<T>::from_raw(mut_ptr<T>::from_raw_parts(static_cast<T*>(raw))); }
+}
+
 struct StatementNode {
-    sqlite3_stmt*  statement {};
-    StatementNode* next {};
+    sqlite3_stmt*              statement {};
+    Option<Box<StatementNode>> next;
 };
 struct BlobNode {
-    sqlite3_blob* blob {};
-    BlobNode*     next {};
+    sqlite3_blob*         blob {};
+    Option<Box<BlobNode>> next;
 };
 auto database_error(Database& db, int code) -> Error;
 struct Database {
@@ -38,10 +70,10 @@ struct Database {
     unsigned long long statements {}, blobs {};
     bool               control_allowed {}, poisoned {};
     struct Gate {
-        bool               busy {};
-        unsigned long long pending_rollback {};
-        StatementNode*     deferred {};
-        BlobNode*          deferred_blobs {};
+        bool                       busy {};
+        unsigned long long         pending_rollback {};
+        Option<Box<StatementNode>> deferred;
+        Option<Box<BlobNode>>      deferred_blobs;
     };
     rstd::sync::Mutex<Gate> gate { Gate {} };
     rstd::sync::Condvar     gate_changed;
@@ -77,13 +109,12 @@ struct Database {
         });
         state->busy = true;
     }
-    void release_statement(StatementNode* node) {
-        if (! node) return;
+    void release_statement(Box<StatementNode> node) {
         bool drain_here = false;
         {
             auto state      = gate.lock().unwrap();
-            node->next      = state->deferred;
-            state->deferred = node;
+            node->next      = state->deferred.take();
+            state->deferred = Some(rstd::move(node));
             if (! state->busy) {
                 state->busy = true;
                 drain_here  = true;
@@ -91,20 +122,17 @@ struct Database {
         }
         if (drain_here) drain();
     }
-    auto close_blob(BlobNode* node) -> int {
-        int  code = sqlite3_blob_close(node->blob);
-        auto owned =
-            alloc::boxed::Box<BlobNode>::from_raw(rstd::mut_ptr<BlobNode>::from_raw_parts(node));
+    auto close_blob(Box<BlobNode> node) -> int {
+        int code = sqlite3_blob_close(node->blob);
         --blobs;
         return code;
     }
-    void release_blob(BlobNode* node) {
-        if (! node) return;
+    void release_blob(Box<BlobNode> node) {
         bool drain_here = false;
         {
             auto state            = gate.lock().unwrap();
-            node->next            = state->deferred_blobs;
-            state->deferred_blobs = node;
+            node->next            = state->deferred_blobs.take();
+            state->deferred_blobs = Some(rstd::move(node));
             if (! state->busy) {
                 state->busy = true;
                 drain_here  = true;
@@ -127,18 +155,18 @@ struct Database {
     auto drain() -> bool {
         bool rolled_back = false;
         for (;;) {
-            unsigned long long token {};
-            StatementNode*     node = nullptr;
-            BlobNode*          blob = nullptr;
+            unsigned long long         token {};
+            Option<Box<StatementNode>> node;
+            Option<Box<BlobNode>>      blob;
             {
                 auto state = gate.lock().unwrap();
                 token      = rstd::exchange(state->pending_rollback, 0ULL);
                 if (! token && state->deferred) {
-                    node            = state->deferred;
-                    state->deferred = node->next;
+                    node            = state->deferred.take();
+                    state->deferred = (*node)->next.take();
                 } else if (! token && state->deferred_blobs) {
-                    blob                  = state->deferred_blobs;
-                    state->deferred_blobs = blob->next;
+                    blob                  = state->deferred_blobs.take();
+                    state->deferred_blobs = (*blob)->next.take();
                 }
                 if (! token && ! node && ! blob) {
                     state->busy = false;
@@ -160,15 +188,13 @@ struct Database {
             }
             if (node) {
                 callback_error = None();
-                (void)sqlite3_finalize(node->statement);
+                (void)sqlite3_finalize((*node)->statement);
                 callback_error = None();
-                auto owned     = alloc::boxed::Box<StatementNode>::from_raw(
-                    rstd::mut_ptr<StatementNode>::from_raw_parts(node));
                 --statements;
             }
             if (blob) {
                 callback_error = None();
-                (void)close_blob(blob);
+                (void)close_blob(blob.take().unwrap());
                 callback_error = None();
             }
         }
@@ -213,15 +239,15 @@ auto complete(DatabaseCall& call, Result<T, Error> value) -> Result<T, Error> {
     return rstd::move(value);
 }
 struct FtsContext {
-    Database*                  database;
+    Database&                  database;
     rstd::sync::Weak<FtsOwner> owner;
 };
 struct ScalarContext {
-    Database*                     database;
+    Database&                     database;
     rstd::sync::Weak<ScalarOwner> owner;
 };
 struct FtsInstance {
-    Database*                       database;
+    Database&                       database;
     rstd::sync::Weak<FtsOwner>      owner;
     rstd::sync::Weak<FtsTokenOwner> tokenizer;
     usize                           index;
@@ -236,7 +262,7 @@ auto copy_fts_failure(const FtsFailure& value) -> FtsFailure {
 auto FtsTokenSink::emit(slice<u8> token, usize start, usize end, bool colocated) noexcept
     -> Result<empty, FtsFailure> {
     if (failure_.is_some()) return Err(copy_fts_failure(*failure_));
-    if (database_->cancelled())
+    if (database_.cancelled())
         failure_ = Some(FtsFailure {
             ErrorKind::Cancelled, SQLITE_INTERRUPT, String::make("operation cancelled"_str) });
     else if (start > end || end > input_size_ || token.len() > usize(INT_MAX) ||
@@ -244,13 +270,15 @@ auto FtsTokenSink::emit(slice<u8> token, usize start, usize end, bool colocated)
         failure_ = Some(FtsFailure {
             ErrorKind::Input, SQLITE_ERROR, String::make("invalid token range or flags"_str) });
     if (failure_.is_some()) return Err(copy_fts_failure(*failure_));
-    auto bytes = token.is_empty() ? "" : reinterpret_cast<const char*>(token.as_raw_ptr());
-    int  code  = emit_(context_,
-                       colocated ? FTS5_TOKEN_COLOCATED : 0,
-                       bytes,
-                       int(token.len().to_primitive()),
-                       int(start.to_primitive()),
-                       int(end.to_primitive()));
+    int code;
+    [[unsafe]] {
+        code = emit_(context_,
+                     colocated ? FTS5_TOKEN_COLOCATED : 0,
+                     sqlite_text(token),
+                     int(token.len().to_primitive()),
+                     int(start.to_primitive()),
+                     int(end.to_primitive()));
+    }
     if (code != SQLITE_OK) {
         failure_ = Some(FtsFailure {
             ErrorKind::Database, code, String::make("FTS5 token callback failed"_str) });
@@ -263,8 +291,8 @@ auto FtsTokenSink::emit(slice<u8> token, usize start, usize end, bool colocated)
 struct FtsAdapter {
     static auto create(void* raw, const char** args, int count, Fts5Tokenizer** out) noexcept
         -> int {
-        auto& context = *static_cast<FtsContext*>(raw);
-        auto& db      = *context.database;
+        auto& context = sqlite_context<FtsContext>(raw);
+        auto& db      = context.database;
         if (db.cancelled()) return SQLITE_INTERRUPT;
         auto owner = context.owner.upgrade();
         if (! owner) {
@@ -276,9 +304,11 @@ struct FtsAdapter {
         auto allocated = Vec<FtsArgument>::try_with_capacity(usize(count));
         if (allocated.is_err()) return SQLITE_NOMEM;
         auto arguments = rstd::move(allocated).unwrap();
-        for (int i = 0; i < count; ++i)
-            arguments.push(FtsArgument { slice<u8>::from_raw_parts(
-                reinterpret_cast<const rstd::byte*>(args[i]), usize(std::strlen(args[i]))) });
+        for (int i = 0; i < count; ++i) {
+            slice<u8> argument;
+            [[unsafe]] { argument = rstd::ffi::CStr::from_ptr(args[i]).to_bytes(); }
+            arguments.push(FtsArgument { argument });
+        }
         auto created = owner->factory->operator()(arguments.as_slice());
         if (created.is_err()) {
             auto failure = rstd::move(created).unwrap_err();
@@ -296,16 +326,22 @@ struct FtsAdapter {
             owner->instances.push(None());
         }
         auto instance = alloc::boxed::Box<FtsInstance>::try_make(
-            FtsInstance { &db, owner.downgrade(), tokenizer.downgrade(), index });
+            FtsInstance { db, owner.downgrade(), tokenizer.downgrade(), index });
         if (instance.is_err()) return SQLITE_NOMEM;
         owner->instances[index] = Some(rstd::move(tokenizer));
-        *out =
-            reinterpret_cast<Fts5Tokenizer*>(rstd::move(instance).unwrap().into_raw().as_raw_ptr());
+        [[unsafe]] {
+            *out = reinterpret_cast<Fts5Tokenizer*>(
+                rstd::move(instance).unwrap().into_raw().as_raw_ptr());
+        }
         return SQLITE_OK;
     }
     static void destroy(Fts5Tokenizer* raw) noexcept {
-        auto instance = alloc::boxed::Box<FtsInstance>::from_raw(
-            rstd::mut_ptr<FtsInstance>::from_raw_parts(reinterpret_cast<FtsInstance*>(raw)));
+        auto instance = [&] {
+            [[unsafe]] {
+                return Box<FtsInstance>::from_raw(
+                    mut_ptr<FtsInstance>::from_raw_parts(reinterpret_cast<FtsInstance*>(raw)));
+            }
+        }();
         auto owner = instance->owner.upgrade();
         if (owner && instance->index < owner->instances.len())
             owner->instances[instance->index] = None();
@@ -318,8 +354,8 @@ struct FtsAdapter {
                          const char*    locale,
                          int            locale_size,
                          int (*emit)(void*, int, const char*, int, int, int)) noexcept -> int {
-        auto& instance = *reinterpret_cast<FtsInstance*>(raw);
-        auto& db       = *instance.database;
+        auto& instance = sqlite_context<FtsInstance>(raw);
+        auto& db       = instance.database;
         if (db.cancelled()) return SQLITE_INTERRUPT;
         auto owner = instance.owner.upgrade();
         auto token = instance.tokenizer.upgrade();
@@ -338,17 +374,13 @@ struct FtsAdapter {
         case FTS5_TOKENIZE_AUX: mode = FtsMode::Auxiliary; break;
         default: return SQLITE_MISUSE;
         }
-        static const rstd::byte empty_byte {};
-        auto                    text_bytes = slice<u8>::from_raw_parts(
-            text ? reinterpret_cast<const rstd::byte*>(text) : &empty_byte, usize(size));
-        Option<slice<u8>> locale_bytes;
-        if (locale)
-            locale_bytes = Some(slice<u8>::from_raw_parts(
-                reinterpret_cast<const rstd::byte*>(locale), usize(locale_size)));
-        const Cancellation* cancellation = db.cancellation.is_some() ? &*db.cancellation : nullptr;
-        FtsInput            input(text_bytes, mode, locale_bytes, cancellation);
-        FtsTokenSink        sink(db, context, emit, usize(size));
-        auto                result = token->tokenizer->operator()(input, sink);
+        auto text_bytes = sqlite_bytes(text, usize(size));
+        auto locale_bytes =
+            locale ? Some(sqlite_bytes(locale, usize(locale_size))) : None<slice<u8>>();
+        auto         cancellation = db.cancellation.as_ref();
+        FtsInput     input(text_bytes, mode, locale_bytes, cancellation);
+        FtsTokenSink sink(db, context, emit, usize(size));
+        auto         result = token->tokenizer->operator()(input, sink);
         if (sink.failure_.is_some()) {
             auto failure      = sink.failure_.take().unwrap();
             int  code         = failure.code;
@@ -374,13 +406,13 @@ struct ScalarAdapter {
                 sqlite3_result_error_toobig(context);
             return;
         }
-        auto text = bytes.is_empty() ? "" : reinterpret_cast<const char*>(bytes.as_raw_ptr());
+        auto text = sqlite_text(bytes);
         sqlite3_result_error(context, text, int(bytes.len().to_primitive()));
         if (code != SQLITE_ERROR) sqlite3_result_error_code(context, code);
     }
     static void invoke(sqlite3_context* context, int count, sqlite3_value** args) noexcept {
-        auto& registration = *static_cast<ScalarContext*>(sqlite3_user_data(context));
-        auto& db           = *registration.database;
+        auto& registration = sqlite_context<ScalarContext>(sqlite3_user_data(context));
+        auto& db           = registration.database;
         if (db.cancelled()) {
             sqlite3_result_error_code(context, SQLITE_INTERRUPT);
             return;
@@ -394,24 +426,29 @@ struct ScalarAdapter {
             db.callback_error = Some(rstd::move(failure));
             return;
         }
-        if (count != 1 || ! args || ! args[0]) {
+        if (count != 1 || ! args) {
+            sqlite3_result_error_code(context, SQLITE_MISUSE);
+            return;
+        }
+        sqlite3_value* argument;
+        [[unsafe]] { argument = args[0]; }
+        if (! argument) {
             sqlite3_result_error_code(context, SQLITE_MISUSE);
             return;
         }
         Option<slice<u8>> value;
-        if (sqlite3_value_type(args[0]) != SQLITE_NULL) {
-            auto bytes = sqlite3_value_text(args[0]);
+        if (sqlite3_value_type(argument) != SQLITE_NULL) {
+            auto bytes = sqlite3_value_text(argument);
             if (! bytes) {
                 sqlite3_result_error_nomem(context);
                 return;
             }
-            int length = sqlite3_value_bytes(args[0]);
-            value      = Some(slice<u8>::from_raw_parts(reinterpret_cast<const rstd::byte*>(bytes),
-                                                        usize(length)));
+            int length = sqlite3_value_bytes(argument);
+            value      = Some(sqlite_bytes(bytes, usize(length)));
         }
-        const Cancellation* cancellation = db.cancellation.is_some() ? &*db.cancellation : nullptr;
-        ScalarInput         input(value, cancellation);
-        auto                result = owner->function->operator()(input);
+        auto        cancellation = db.cancellation.as_ref();
+        ScalarInput input(value, cancellation);
+        auto        result = owner->function->operator()(input);
         if (result.is_err()) {
             auto failure = rstd::move(result).unwrap_err();
             int  code    = failure.kind == ErrorKind::Cancelled ? SQLITE_INTERRUPT : SQLITE_ERROR;
@@ -430,9 +467,9 @@ struct ScalarAdapter {
         }
         auto text  = rstd::move(result_value).unwrap();
         auto bytes = text.as_str().as_bytes();
-        auto ptr   = bytes.is_empty() ? "" : reinterpret_cast<const char*>(bytes.as_raw_ptr());
+        auto ptr   = sqlite_text(bytes);
         sqlite3_result_text64(
-            context, ptr, bytes.len().to_primitive(), SQLITE_TRANSIENT, SQLITE_UTF8);
+            context, ptr, bytes.len().to_primitive(), sqlite_transient(), SQLITE_UTF8);
     }
 };
 } // namespace sqlito
@@ -446,15 +483,15 @@ auto execute_batch_owned(const Arc<Database>& db, ref<str> sql, unsigned long lo
     if (! call.entered) return Err(error(ErrorKind::State, "connection is occupied"_str));
     if (! db || ! db->valid(token))
         return Err(error(ErrorKind::State, "session is unavailable"_str));
-    auto bytes  = rstd_try(terminated(sql));
-    auto cursor = reinterpret_cast<const char*>(bytes.data());
-    while (*cursor) {
+    auto bytes = rstd_try(terminated(sql));
+    auto input = bytes.as_slice();
+    while (input.len() > usize(1)) {
         if (! db->valid(token)) return Err(error(ErrorKind::State, "session is unavailable"_str));
         if (db->cancelled()) return Err(error(ErrorKind::Cancelled, "operation cancelled"_str));
         sqlite3_stmt* statement = nullptr;
         const char*   tail      = nullptr;
         db->callback_error      = None();
-        auto code               = sqlite3_prepare_v2(db->handle, cursor, -1, &statement, &tail);
+        auto code = sqlite3_prepare_v2(db->handle, input.as_raw_ptr(), -1, &statement, &tail);
         struct Finalize {
             sqlite3_stmt* statement;
             ~Finalize() {
@@ -464,8 +501,10 @@ auto execute_batch_owned(const Arc<Database>& db, ref<str> sql, unsigned long lo
         if (code != SQLITE_OK) return Err(database_error(*db, code));
         if (call.rollback_pending())
             return Err(error(ErrorKind::State, "transaction released during operation"_str));
-        if (tail == cursor) return Err(error(ErrorKind::Input, "SQL parser made no progress"_str));
-        cursor = tail;
+        auto consumed = sqlite_tail_offset(input.as_raw_ptr(), tail);
+        if (consumed == usize())
+            return Err(error(ErrorKind::Input, "SQL parser made no progress"_str));
+        input = input.subslice(consumed, input.len() - consumed);
         if (! statement) continue;
         if (sqlite3_bind_parameter_count(statement) != 0)
             return Err(error(ErrorKind::Unbound, "batch statements cannot contain parameters"_str));
@@ -504,7 +543,7 @@ auto Connection::enter_run(const Cancellation& cancel) -> Result<RunScope, Error
             database_->handle,
             1000,
             [](void* context) {
-                auto& db = *static_cast<Database*>(context);
+                auto& db = sqlite_context<Database>(context);
                 return ! db.control_allowed && db.cancelled() ? 1 : 0;
             },
             &*database_);
@@ -523,12 +562,12 @@ Connection::RunScope::~RunScope() {
     database->drain();
 }
 
-Blob::Blob(Arc<Database> db, BlobNode* node, unsigned long long token, BlobMode mode)
+Blob::Blob(Arc<Database> db, Box<BlobNode> node, unsigned long long token, BlobMode mode)
     : database_(rstd::move(db)),
-      node_(node),
+      node_(Some(rstd::move(node))),
       token_(token),
       mode_(mode),
-      length_(usize(sqlite3_blob_bytes(node->blob))) {
+      length_(usize(sqlite3_blob_bytes((*node_)->blob))) {
     ++database_->blobs;
 }
 
@@ -568,9 +607,9 @@ auto Blob::open_owned(const Arc<Database>& database,
     sqlite3_blob* handle      = nullptr;
     database->callback_error  = None();
     int code                  = sqlite3_blob_open(database->handle,
-                                                  reinterpret_cast<const char*>(schema_name.data()),
-                                                  reinterpret_cast<const char*>(table_name.data()),
-                                                  reinterpret_cast<const char*>(column_name.data()),
+                                                  schema_name.data(),
+                                                  table_name.data(),
+                                                  column_name.data(),
                                                   row_id.to_primitive(),
                                                   mode == BlobMode::ReadWrite ? 1 : 0,
                                                   &handle);
@@ -583,13 +622,12 @@ auto Blob::open_owned(const Arc<Database>& database,
         (void)sqlite3_blob_close(handle);
         return Err(error(ErrorKind::State, "transaction released during operation"_str));
     }
-    auto node = alloc::boxed::Box<BlobNode>::try_make(BlobNode { handle, nullptr });
+    auto node = alloc::boxed::Box<BlobNode>::try_make(BlobNode { handle, None() });
     if (node.is_err()) {
         (void)sqlite3_blob_close(handle);
         return Err(database_error(database->handle, SQLITE_NOMEM));
     }
-    auto pointer = rstd::move(node).unwrap().into_raw().as_raw_ptr();
-    auto value   = Blob(database.clone(), pointer, token, mode);
+    auto value = Blob(database.clone(), rstd::move(node).unwrap(), token, mode);
     if (call.finish())
         return Err(error(ErrorKind::State, "transaction released during operation"_str));
     return Ok(rstd::move(value));
@@ -597,7 +635,7 @@ auto Blob::open_owned(const Arc<Database>& database,
 
 Blob::Blob(Blob&& other) noexcept
     : database_(rstd::move(other.database_)),
-      node_(rstd::exchange(other.node_, nullptr)),
+      node_(other.node_.take()),
       token_(other.token_),
       mode_(other.mode_),
       length_(other.length_) {
@@ -605,9 +643,9 @@ Blob::Blob(Blob&& other) noexcept
 
 auto Blob::operator=(Blob&& other) noexcept -> Blob& {
     if (this != &other) {
-        if (node_) database_->release_blob(node_);
+        if (node_) database_->release_blob(node_.take().unwrap());
         database_ = rstd::move(other.database_);
-        node_     = rstd::exchange(other.node_, nullptr);
+        node_     = other.node_.take();
         token_    = other.token_;
         mode_     = other.mode_;
         length_   = other.length_;
@@ -616,7 +654,7 @@ auto Blob::operator=(Blob&& other) noexcept -> Blob& {
 }
 
 Blob::~Blob() {
-    if (node_) database_->release_blob(node_);
+    if (node_) database_->release_blob(node_.take().unwrap());
 }
 
 auto Blob::len() -> Result<usize, Error> {
@@ -638,7 +676,7 @@ auto Blob::read_at(mut_ref<u8[]> buffer, usize offset) -> Result<empty, Error> {
         buffer.is_empty() ? static_cast<void*>(&unused) : static_cast<void*>(buffer.as_raw_ptr());
     database_->callback_error = None();
     int code                  = sqlite3_blob_read(
-        node_->blob, target, int(buffer.len().to_primitive()), int(offset.to_primitive()));
+        (*node_)->blob, target, int(buffer.len().to_primitive()), int(offset.to_primitive()));
     if (code != SQLITE_OK) return Err(database_error(*database_, code));
     return complete(call, Result<empty, Error>(Ok(empty {})));
 }
@@ -654,7 +692,7 @@ auto Blob::write_at(slice<u8> buffer, usize offset) -> Result<empty, Error> {
                                                   : static_cast<const void*>(buffer.as_raw_ptr());
     database_->callback_error = None();
     int code                  = sqlite3_blob_write(
-        node_->blob, source, int(buffer.len().to_primitive()), int(offset.to_primitive()));
+        (*node_)->blob, source, int(buffer.len().to_primitive()), int(offset.to_primitive()));
     if (code != SQLITE_OK) return Err(database_error(*database_, code));
     return complete(call, Result<empty, Error>(Ok(empty {})));
 }
@@ -664,16 +702,16 @@ auto Blob::close() -> Result<empty, Error> {
     DatabaseCall call(database_);
     if (! call.entered) return Err(error(ErrorKind::State, "connection is occupied"_str));
     database_->callback_error = None();
-    int code                  = database_->close_blob(rstd::exchange(node_, nullptr));
+    int code                  = database_->close_blob(node_.take().unwrap());
     if (code != SQLITE_OK) return Err(database_error(*database_, code));
     return complete(call, Result<empty, Error>(Ok(empty {})));
 }
 
 Statement::Statement(Arc<Database>      db,
                      sqlite3_stmt*      stmt,
-                     StatementNode*     node,
+                     Box<StatementNode> node,
                      unsigned long long token)
-    : database_(rstd::move(db)), handle_(stmt), node_(node), token_(token) {
+    : database_(rstd::move(db)), handle_(stmt), node_(Some(rstd::move(node))), token_(token) {
     ++database_->statements;
     for (int i = 0; i < sqlite3_bind_parameter_count(stmt); ++i) bound_.push(false);
 }
@@ -703,7 +741,7 @@ auto Statement::column(usize index) -> Result<int, Error> {
 Statement::Statement(Statement&& other) noexcept
     : database_(rstd::move(other.database_)),
       handle_(rstd::exchange(other.handle_, nullptr)),
-      node_(rstd::exchange(other.node_, nullptr)),
+      node_(other.node_.take()),
       token_(other.token_),
       state_(other.state_),
       bound_(rstd::move(other.bound_)) {
@@ -711,10 +749,10 @@ Statement::Statement(Statement&& other) noexcept
 
 auto Statement::operator=(Statement&& other) noexcept -> Statement& {
     if (this != &other) {
-        if (node_) database_->release_statement(node_);
+        if (node_) database_->release_statement(node_.take().unwrap());
         database_ = rstd::move(other.database_);
         handle_   = rstd::exchange(other.handle_, nullptr);
-        node_     = rstd::exchange(other.node_, nullptr);
+        node_     = other.node_.take();
         token_    = other.token_;
         state_    = other.state_;
         bound_    = rstd::move(other.bound_);
@@ -723,7 +761,7 @@ auto Statement::operator=(Statement&& other) noexcept -> Statement& {
 }
 
 Statement::~Statement() {
-    if (node_) database_->release_statement(node_);
+    if (node_) database_->release_statement(node_.take().unwrap());
 }
 
 auto Statement::bind(usize index, i64 value) -> Result<empty, Error> {
@@ -747,12 +785,13 @@ auto Statement::bind_text(usize index, ref<str> value) -> Result<empty, Error> {
     DatabaseCall call(database_);
     if (! call.entered) return Err(error(ErrorKind::State, "connection is occupied"_str));
     auto slot = rstd_try(binding(index));
-    auto ptr = value.is_empty() ? "" : reinterpret_cast<const char*>(value.as_bytes().as_raw_ptr());
+    auto ptr  = sqlite_text(value.as_bytes());
     return complete(
         call,
-        bound(index,
-              sqlite3_bind_text64(
-                  handle_, slot, ptr, value.len().to_primitive(), SQLITE_TRANSIENT, SQLITE_UTF8)));
+        bound(
+            index,
+            sqlite3_bind_text64(
+                handle_, slot, ptr, value.len().to_primitive(), sqlite_transient(), SQLITE_UTF8)));
 }
 
 auto Statement::bind_blob(usize index, slice<u8> value) -> Result<empty, Error> {
@@ -765,7 +804,7 @@ auto Statement::bind_blob(usize index, slice<u8> value) -> Result<empty, Error> 
     return complete(call,
                     bound(index,
                           sqlite3_bind_blob64(
-                              handle_, slot, ptr, value.len().to_primitive(), SQLITE_TRANSIENT)));
+                              handle_, slot, ptr, value.len().to_primitive(), sqlite_transient())));
 }
 
 auto Statement::bind_null(usize index) -> Result<empty, Error> {
@@ -881,7 +920,7 @@ auto Statement::blob(usize index) -> Result<Option<Vec<u8>>, Error> {
         return complete(call, Result<Option<Vec<u8>>, Error>(Ok(Some(Vec<u8> {}))));
     }
     auto length = usize(sqlite3_column_bytes(handle_, slot));
-    auto bytes  = slice<u8>::from_raw_parts(static_cast<const rstd::byte*>(ptr), length);
+    auto bytes  = sqlite_bytes(ptr, length);
     auto value  = Vec<u8>::with_capacity(length);
     for (auto byte : bytes) value.push(rstd::move(byte));
     return complete(call, Result<Option<Vec<u8>>, Error>(Ok(Some(rstd::move(value)))));
@@ -898,8 +937,7 @@ auto Statement::text(usize index) -> Result<Option<String>, Error> {
     if (type != SQLITE_TEXT) return Err(error(ErrorKind::Type, "column is not text"_str));
     auto ptr = sqlite3_column_text(handle_, slot);
     if (! ptr) return Err(database_error(database_->handle, SQLITE_NOMEM));
-    auto bytes = slice<u8>::from_raw_parts(reinterpret_cast<const rstd::byte*>(ptr),
-                                           usize(sqlite3_column_bytes(handle_, slot)));
+    auto bytes = sqlite_bytes(ptr, usize(sqlite3_column_bytes(handle_, slot)));
     auto value =
         rstd_try(rstd::str_::from_utf8(bytes), error(ErrorKind::Type, "text is not UTF-8"_str));
     return complete(call, Result<Option<String>, Error>(Ok(Some(String::make(value)))));
@@ -914,14 +952,14 @@ auto Connection::open(ref<str> path, OpenMode mode) -> Result<Connection, Error>
     default: return Err(error(ErrorKind::Input, "invalid connection open mode"_str));
     }
     auto  name   = rstd_try(terminated(path));
-    auto  opened = rstd_try(open_database(reinterpret_cast<const char*>(name.data()), flags));
+    auto  opened = rstd_try(open_database(name.data(), flags));
     auto* handle = opened.handle;
     (void)sqlite3_extended_result_codes(handle, 1);
     auto database = Arc<Database>::make(rstd::move(opened));
     int  code     = sqlite3_set_authorizer(
         handle,
         [](void* context, int action, const char*, const char*, const char*, const char*) {
-            auto& db = *static_cast<Database*>(context);
+            auto& db = sqlite_context<Database>(context);
             return (action == SQLITE_TRANSACTION || action == SQLITE_SAVEPOINT) &&
                            ! db.control_allowed
                        ? SQLITE_DENY
@@ -982,21 +1020,23 @@ auto Connection::register_or_replace_fts5_tokenizer(String name, FtsFactory fact
     int finalized = sqlite3_finalize(stmt);
     if (code == SQLITE_OK && finalized != SQLITE_OK) code = finalized;
     if (code != SQLITE_OK) return Err(database_error(database_->handle, code));
-    if (! api || api->iVersion < 3 || ! api->xCreateTokenizer_v2)
+    auto register_tokenizer = [&] {
+        [[unsafe]] { return api && api->iVersion >= 3 ? api->xCreateTokenizer_v2 : nullptr; }
+    }();
+    if (! register_tokenizer)
         return Err(error(ErrorKind::State, "FTS5 tokenizer v2 unavailable"_str));
     auto owner_result = Arc<FtsOwner>::try_make(rstd::move(factory));
     if (owner_result.is_err()) return Err(database_error(database_->handle, SQLITE_NOMEM));
     auto owner = rstd::move(owner_result).unwrap();
     auto context_result =
-        alloc::boxed::Box<FtsContext>::try_make(FtsContext { &*database_, owner.downgrade() });
+        alloc::boxed::Box<FtsContext>::try_make(FtsContext { *database_, owner.downgrade() });
     if (context_result.is_err()) return Err(database_error(database_->handle, SQLITE_NOMEM));
     auto              context = rstd::move(context_result).unwrap();
     fts5_tokenizer_v2 methods { 2, FtsAdapter::create, FtsAdapter::destroy, FtsAdapter::tokenize };
-    code = api->xCreateTokenizer_v2(
-        api, reinterpret_cast<const char*>(bytes.data()), &*context, &methods, [](void* raw) {
-            auto owned = alloc::boxed::Box<FtsContext>::from_raw(
-                rstd::mut_ptr<FtsContext>::from_raw_parts(static_cast<FtsContext*>(raw)));
-        });
+    [[unsafe]] {
+        code = register_tokenizer(
+            api, bytes.data(), &*context, &methods, delete_sqlite_context<FtsContext>);
+    }
     if (code != SQLITE_OK) return Err(database_error(database_->handle, code));
     (void)rstd::move(context).into_raw();
     if (call.finish())
@@ -1017,26 +1057,22 @@ auto Connection::register_or_replace_scalar_function(String         name,
     auto bytes        = rstd_try(terminated(name.as_str()));
     auto owner_result = Arc<ScalarOwner>::try_make(rstd::move(function));
     if (owner_result.is_err()) return Err(database_error(database_->handle, SQLITE_NOMEM));
-    auto owner          = rstd::move(owner_result).unwrap();
-    auto context_result = alloc::boxed::Box<ScalarContext>::try_make(
-        ScalarContext { &*database_, owner.downgrade() });
+    auto owner = rstd::move(owner_result).unwrap();
+    auto context_result =
+        alloc::boxed::Box<ScalarContext>::try_make(ScalarContext { *database_, owner.downgrade() });
     if (context_result.is_err()) return Err(database_error(database_->handle, SQLITE_NOMEM));
     auto raw                  = rstd::move(context_result).unwrap().into_raw().as_raw_ptr();
     database_->callback_error = None();
     int flags                 = SQLITE_UTF8 | (deterministic ? SQLITE_DETERMINISTIC : 0);
-    int code                  = sqlite3_create_function_v2(
-        database_->handle,
-        reinterpret_cast<const char*>(bytes.data()),
-        1,
-        flags,
-        raw,
-        ScalarAdapter::invoke,
-        nullptr,
-        nullptr,
-        [](void* value) {
-            auto owned = alloc::boxed::Box<ScalarContext>::from_raw(
-                rstd::mut_ptr<ScalarContext>::from_raw_parts(static_cast<ScalarContext*>(value)));
-        });
+    int code                  = sqlite3_create_function_v2(database_->handle,
+                                                           bytes.data(),
+                                                           1,
+                                                           flags,
+                                                           raw,
+                                                           ScalarAdapter::invoke,
+                                                           nullptr,
+                                                           nullptr,
+                                                           delete_sqlite_context<ScalarContext>);
     if (code != SQLITE_OK) return Err(database_error(*database_, code));
     if (call.finish())
         return Err(error(ErrorKind::State, "transaction released during operation"_str));
@@ -1089,31 +1125,28 @@ auto Connection::prepare_owned(const Arc<Database>& database_,
     sqlite3_stmt* statement   = nullptr;
     const char*   tail        = nullptr;
     database_->callback_error = None();
-    int code                  = sqlite3_prepare_v3(database_->handle,
-                                                   reinterpret_cast<const char*>(bytes.data()),
-                                                   int(bytes.len().to_primitive()),
-                                                   0,
-                                                   &statement,
-                                                   &tail);
+    int code                  = sqlite3_prepare_v3(
+        database_->handle, bytes.data(), int(bytes.len().to_primitive()), 0, &statement, &tail);
     if (code != SQLITE_OK) return Err(database_error(*database_, code));
     if (call.rollback_pending()) {
         (void)sqlite3_finalize(statement);
         return Err(error(ErrorKind::State, "transaction released during operation"_str));
     }
     if (! statement) return Err(error(ErrorKind::Input, "empty statement"_str));
-    for (; *tail; ++tail) {
-        if (*tail != ' ' && *tail != '\t' && *tail != '\r' && *tail != '\n' && *tail != '\f') {
+    auto input  = bytes.as_slice();
+    auto offset = sqlite_tail_offset(input.as_raw_ptr(), tail);
+    for (auto byte : input.subslice(offset, input.len() - usize(1) - offset)) {
+        if (byte != ' ' && byte != '\t' && byte != '\r' && byte != '\n' && byte != '\f') {
             (void)sqlite3_finalize(statement);
             return Err(error(ErrorKind::Input, "trailing SQL is not allowed"_str));
         }
     }
-    auto node = alloc::boxed::Box<StatementNode>::try_make(StatementNode { statement, nullptr });
+    auto node = alloc::boxed::Box<StatementNode>::try_make(StatementNode { statement, None() });
     if (node.is_err()) {
         (void)sqlite3_finalize(statement);
         return Err(database_error(database_->handle, SQLITE_NOMEM));
     }
-    auto ptr   = rstd::move(node).unwrap().into_raw().as_raw_ptr();
-    auto value = Statement { database_.clone(), statement, ptr, token };
+    auto value = Statement { database_.clone(), statement, rstd::move(node).unwrap(), token };
     if (call.finish()) {
         return Err(error(ErrorKind::State, "transaction released during operation"_str));
     }

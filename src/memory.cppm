@@ -81,16 +81,22 @@ struct MemoryState {
     }
 };
 
+auto active_memory_state() noexcept -> Option<mut_ref<MemoryState>> {
+    auto* state = memory_target.load(Ordering::Acquire);
+    if (! state) return None();
+    // SQLite may invoke the allocator only between installation and shutdown.
+    [[unsafe]] { return Some(mut_ref<MemoryState>::from_ref(*state)); }
+}
 auto memory_layout(usize size) noexcept -> Layout {
-    return Layout::from_size_align_unchecked(size, usize(16));
+    return Layout::from_size_align(size, usize(16)).unwrap();
 }
 auto memory_roundup(int size) noexcept -> int {
     if (size <= 0) return 0;
     auto layout = Layout::from_size_align(usize(size), usize(16));
     if (layout.is_none()) return 0;
-    auto* state = memory_target.load(Ordering::Acquire);
-    if (! state) return 0;
-    auto rounded = state->pool.good_size(*layout);
+    auto state = active_memory_state();
+    if (state.is_none()) return 0;
+    auto rounded = (*state)->pool.good_size(*layout);
     return rounded >= usize(size) && rounded <= usize(INT_MAX)
                ? static_cast<int>(rounded.to_primitive())
                : 0;
@@ -99,15 +105,17 @@ auto memory_malloc(int size) noexcept -> void* {
     if (size <= 0) return nullptr;
     auto layout = Layout::from_size_align(usize(size), usize(16));
     if (layout.is_none()) return nullptr;
-    auto* state = memory_target.load(Ordering::Acquire);
-    if (! state) return nullptr;
-    auto result = state->pool.allocate(*layout);
+    auto state = active_memory_state();
+    if (state.is_none()) return nullptr;
+    auto result = (*state)->pool.allocate(*layout);
     return result.is_ok() ? result->pointer : nullptr;
 }
 void memory_free(void* pointer) noexcept {
     if (! pointer) return;
-    auto* state = memory_target.load(Ordering::Acquire);
-    state->pool.deallocate(pointer, memory_layout(state->pool.allocation_size(pointer)));
+    auto state = active_memory_state().unwrap();
+    [[unsafe]] {
+        state->pool.deallocate(pointer, memory_layout(state->pool.allocation_size(pointer)));
+    }
 }
 auto memory_realloc(void* pointer, int size) noexcept -> void* {
     if (! pointer) return memory_malloc(size);
@@ -117,27 +125,31 @@ auto memory_realloc(void* pointer, int size) noexcept -> void* {
     }
     auto new_layout = Layout::from_size_align(usize(size), usize(16));
     if (new_layout.is_none()) return nullptr;
-    auto* state        = memory_target.load(Ordering::Acquire);
-    auto  old_layout   = memory_layout(state->pool.allocation_size(pointer));
-    auto  old_capacity = state->pool.usable_size(pointer);
+    auto state        = active_memory_state().unwrap();
+    auto old_layout   = memory_layout(state->pool.allocation_size(pointer));
+    auto old_capacity = state->pool.usable_size(pointer);
     if (new_layout->size() > old_capacity) {
         auto result = state->pool.allocate(*new_layout);
         if (result.is_err()) return nullptr;
         // SQLite may use the full xSize capacity after an in-place shrink.
-        rstd::mem::memcpy(result->pointer, pointer, old_capacity);
-        state->pool.deallocate(pointer, old_layout);
+        [[unsafe]] {
+            rstd::mem::memcpy(result->pointer, pointer, old_capacity);
+            state->pool.deallocate(pointer, old_layout);
+        }
         state->copied_bytes.fetch_add(old_capacity, Ordering::Relaxed);
         state->moved_reallocations.fetch_add(usize(1), Ordering::Relaxed);
         return result->pointer;
     }
-    auto result = new_layout->size() >= old_layout.size()
-                      ? state->pool.grow(pointer, old_layout, *new_layout)
-                      : state->pool.shrink(pointer, old_layout, *new_layout);
-    return result.is_ok() ? result->pointer : nullptr;
+    [[unsafe]] {
+        auto result = new_layout->size() >= old_layout.size()
+                          ? state->pool.grow(pointer, old_layout, *new_layout)
+                          : state->pool.shrink(pointer, old_layout, *new_layout);
+        return result.is_ok() ? result->pointer : nullptr;
+    }
 }
 auto memory_size(void* pointer) noexcept -> int {
-    auto* state = memory_target.load(Ordering::Acquire);
-    auto  size  = state->pool.usable_size(pointer);
+    auto state = active_memory_state().unwrap();
+    auto size  = state->pool.usable_size(pointer);
     return size <= usize(INT_MAX) ? static_cast<int>(size.to_primitive()) : 0;
 }
 auto memory_init(void*) noexcept -> int {

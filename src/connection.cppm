@@ -72,11 +72,14 @@ class FtsTokenSink;
 struct FtsAdapter;
 class FtsInput {
     friend struct FtsAdapter;
-    slice<u8>           text_;
-    FtsMode             mode_;
-    Option<slice<u8>>   locale_;
-    const Cancellation* cancel_;
-    FtsInput(slice<u8> text, FtsMode mode, Option<slice<u8>> locale, const Cancellation* cancel)
+    slice<u8>                   text_;
+    FtsMode                     mode_;
+    Option<slice<u8>>           locale_;
+    Option<const Cancellation&> cancel_;
+    FtsInput(slice<u8>                   text,
+             FtsMode                     mode,
+             Option<slice<u8>>           locale,
+             Option<const Cancellation&> cancel)
         : text_(text), mode_(mode), locale_(locale), cancel_(cancel) {}
 
 public:
@@ -94,9 +97,9 @@ using FtsFactory =
 struct ScalarAdapter;
 class ScalarInput {
     friend struct ScalarAdapter;
-    Option<slice<u8>>   value_;
-    const Cancellation* cancel_;
-    ScalarInput(Option<slice<u8>> value, const Cancellation* cancel)
+    Option<slice<u8>>           value_;
+    Option<const Cancellation&> cancel_;
+    ScalarInput(Option<slice<u8>> value, Option<const Cancellation&> cancel)
         : value_(value), cancel_(cancel) {}
 
 public:
@@ -159,7 +162,7 @@ export namespace sqlito
 {
 class FtsTokenSink {
     friend struct FtsAdapter;
-    Database* database_;
+    Database& database_;
     void*     context_;
     int (*emit_)(void*, int, const char*, int, int, int);
     usize              input_size_;
@@ -170,7 +173,7 @@ class FtsTokenSink {
                  void*     context,
                  int (*emit)(void*, int, const char*, int, int, int),
                  usize input_size)
-        : database_(&database), context_(context), emit_(emit), input_size_(input_size) {}
+        : database_(database), context_(context), emit_(emit), input_size_(input_size) {}
 
 public:
     // Offsets are byte positions in the original input, with nondecreasing
@@ -192,13 +195,16 @@ class Transaction;
 class Blob {
     friend class Connection;
     friend class Transaction;
-    Arc<Database>      database_;
-    BlobNode*          node_ {};
-    unsigned long long token_ {};
-    BlobMode           mode_;
-    usize              length_;
+    Arc<Database>                       database_;
+    Option<alloc::boxed::Box<BlobNode>> node_;
+    unsigned long long                  token_ {};
+    BlobMode                            mode_;
+    usize                               length_;
 
-    Blob(Arc<Database> db, BlobNode* node, unsigned long long token, BlobMode mode);
+    Blob(Arc<Database>               db,
+         alloc::boxed::Box<BlobNode> node,
+         unsigned long long          token,
+         BlobMode                    mode);
     auto        ready() -> Result<empty, Error>;
     auto        range(usize count, usize offset) const -> Result<empty, Error>;
     static auto open_owned(const Arc<Database>& database,
@@ -226,10 +232,10 @@ public:
 class Statement {
     friend class Connection;
     friend class Transaction;
-    Arc<Database>      database_;
-    sqlite3_stmt*      handle_ {};
-    StatementNode*     node_ {};
-    unsigned long long token_ {};
+    Arc<Database>                            database_;
+    sqlite3_stmt*                            handle_ {};
+    Option<alloc::boxed::Box<StatementNode>> node_;
+    unsigned long long                       token_ {};
     enum class State
     {
         Ready,
@@ -239,7 +245,10 @@ class Statement {
     };
     State     state_ { State::Ready };
     Vec<bool> bound_;
-    Statement(Arc<Database> db, sqlite3_stmt* stmt, StatementNode* node, unsigned long long token);
+    Statement(Arc<Database>                    db,
+              sqlite3_stmt*                    stmt,
+              alloc::boxed::Box<StatementNode> node,
+              unsigned long long               token);
     auto binding(usize index) -> Result<int, Error>;
     auto bound(usize index, int code) -> Result<empty, Error>;
     auto column(usize index) -> Result<int, Error>;
