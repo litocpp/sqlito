@@ -14,6 +14,35 @@ struct Database;
 struct DatabaseState;
 struct BlobNode;
 struct StatementNode;
+
+template<class Signature>
+class RetainedCallback;
+
+template<class R, class... Args>
+class RetainedCallback<R(Args...) noexcept> {
+    using Storage = alloc::boxed::Box<dyn<FnMut<R(Args...) noexcept>>>;
+    Storage function_;
+
+    explicit RetainedCallback(Storage function): function_(rstd::move(function)) {}
+
+public:
+    template<class F>
+    static auto make(F&& function [[safety::retains]]) -> RetainedCallback {
+        return RetainedCallback(Storage::make(rstd::forward<F>(function)));
+    }
+
+    template<class F>
+    static auto try_make(F&& function [[safety::retains]])
+        -> Result<RetainedCallback, rstd::alloc::AllocError> {
+        auto stored = Storage::try_make(rstd::forward<F>(function));
+        if (stored.is_err()) return Err(rstd::move(stored).unwrap_err());
+        return Ok(RetainedCallback(rstd::move(stored).unwrap()));
+    }
+
+    auto operator()(Args... args) noexcept -> R {
+        return function_->operator()(rstd::forward<Args>(args)...);
+    }
+};
 } // namespace sqlito
 
 export namespace sqlito
@@ -65,13 +94,24 @@ enum class FtsMode
     QueryPrefix,
     Auxiliary
 };
+struct FtsAdapter;
 // Argument and input views are valid only during their synchronous callback.
-struct FtsArgument {
-    slice<u8> bytes;
+class [[safety::borrowed]] FtsArguments {
+    friend struct FtsAdapter;
+    slice<slice<u8>> arguments_;
+    explicit FtsArguments(slice<slice<u8>> arguments): arguments_(arguments) {}
+
+public:
+    FtsArguments(const FtsArguments&)                    = delete;
+    auto operator=(const FtsArguments&) -> FtsArguments& = delete;
+    auto len() const noexcept -> usize { return arguments_.len(); }
+    auto is_empty() const noexcept -> bool { return arguments_.is_empty(); }
+    auto bytes(usize index) const noexcept [[clang::lifetimebound]] -> slice<u8> {
+        return arguments_[index];
+    }
 };
 class FtsTokenSink;
-struct FtsAdapter;
-class FtsInput {
+class [[safety::borrowed]] FtsInput {
     friend struct FtsAdapter;
     slice<u8>                   text_;
     FtsMode                     mode_;
@@ -86,17 +126,22 @@ class FtsInput {
 public:
     FtsInput(const FtsInput&)                    = delete;
     auto operator=(const FtsInput&) -> FtsInput& = delete;
-    auto text() const noexcept -> slice<u8> { return text_; }
+    [[safety::borrow(shared)]]
+    auto text() const noexcept [[clang::lifetimebound]] -> slice<u8> {
+        return text_;
+    }
     auto mode() const noexcept -> FtsMode { return mode_; }
-    auto locale() const noexcept -> Option<slice<u8>> { return locale_; }
+    [[safety::borrow(shared)]]
+    auto locale() const noexcept [[clang::lifetimebound]] -> Option<slice<u8>> {
+        return locale_;
+    }
     auto cancelled() const noexcept -> bool { return cancel_ && cancel_->cancelled(); }
 };
-using FtsTokenizer = alloc::boxed::Box<
-    dyn<FnMut<Result<empty, FtsFailure>(const FtsInput&, FtsTokenSink&) noexcept>>>;
-using FtsFactory =
-    alloc::boxed::Box<dyn<FnMut<Result<FtsTokenizer, FtsFailure>(slice<FtsArgument>) noexcept>>>;
+using FtsTokenizer =
+    RetainedCallback<Result<empty, FtsFailure>(const FtsInput&, FtsTokenSink&) noexcept>;
+using FtsFactory = RetainedCallback<Result<FtsTokenizer, FtsFailure>(const FtsArguments&) noexcept>;
 struct ScalarAdapter;
-class ScalarInput {
+class [[safety::borrowed]] ScalarInput {
     friend struct ScalarAdapter;
     Option<slice<u8>>           value_;
     Option<const Cancellation&> cancel_;
@@ -108,11 +153,14 @@ public:
     auto operator=(const ScalarInput&) -> ScalarInput& = delete;
     // SQL NULL is None; other values are SQLite's bounded text bytes. The
     // returned view is valid only during this synchronous callback.
-    auto value() const noexcept -> Option<slice<u8>> { return value_; }
+    [[safety::borrow(shared)]]
+    auto value() const noexcept [[clang::lifetimebound]] -> Option<slice<u8>> {
+        return value_;
+    }
     auto cancelled() const noexcept -> bool { return cancel_ && cancel_->cancelled(); }
 };
-using ScalarFunction = alloc::boxed::Box<
-    dyn<FnMut<Result<Option<String>, CallbackFailure>(const ScalarInput&) noexcept>>>;
+using ScalarFunction =
+    RetainedCallback<Result<Option<String>, CallbackFailure>(const ScalarInput&) noexcept>;
 } // namespace sqlito
 
 namespace sqlito
@@ -162,7 +210,7 @@ public:
 } // namespace sqlito
 export namespace sqlito
 {
-class FtsTokenSink {
+class [[safety::borrowed]] FtsTokenSink {
     friend struct FtsAdapter;
     Option<const Cancellation&> cancel_;
     void*                       context_;

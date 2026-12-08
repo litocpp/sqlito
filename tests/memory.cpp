@@ -9,6 +9,13 @@ using rstd::sync::Arc;
 using rstd::sync::atomic::Atomic;
 using rstd::sync::atomic::Ordering;
 
+static auto sqlite_buffer(void* allocation, usize length) -> mut_ref<unsigned char[]> {
+    [[unsafe]] {
+        return mut_ref<unsigned char[]>::from_raw_parts(static_cast<unsigned char*>(allocation),
+                                                        length);
+    }
+}
+
 TEST(SqliteMemory, ShutdownRetainsStatisticsAndTrimReleasesMappings) {
     ASSERT_EQ(sqlite3_shutdown(), SQLITE_OK);
     auto owner = sqlito::MemoryRuntime::create().unwrap();
@@ -118,16 +125,18 @@ TEST(SqliteMemory, InitializationFailureRestoresPreviousAllocator) {
 TEST(SqliteMemory, ReallocOomPreservesDataAndFailedOpenReleasesLease) {
     ASSERT_EQ(sqlite3_shutdown(), SQLITE_OK);
     auto  owner = sqlito::MemoryRuntime::create().unwrap();
-    auto* bytes = static_cast<unsigned char*>(sqlite3_malloc(87368));
+    auto* bytes = sqlite3_malloc(87368);
     ASSERT_NE(bytes, nullptr);
-    EXPECT_EQ(reinterpret_cast<rstd::uintptr_t>(bytes) % 16, rstd::uintptr_t());
+    rstd::uintptr_t address;
+    [[unsafe]] { address = reinterpret_cast<rstd::uintptr_t>(bytes); }
+    EXPECT_EQ(address % 16, rstd::uintptr_t());
     EXPECT_GE(sqlite3_msize(bytes), sqlite3_uint64(87368));
-    bytes[0]     = 79;
+    sqlite_buffer(bytes, usize(1))[usize()] = 79;
     auto  limit  = sqlite3_hard_heap_limit64(sqlite3_memory_used());
     auto  before = owner.snapshot();
     auto* grown  = sqlite3_realloc(bytes, 262144);
     EXPECT_EQ(grown, nullptr);
-    EXPECT_EQ(bytes[0], 79);
+    EXPECT_EQ(sqlite_buffer(bytes, usize(1))[usize()], 79);
     EXPECT_EQ(owner.snapshot().adapter.moved_reallocations, before.adapter.moved_reallocations);
     EXPECT_EQ(owner.snapshot().adapter.copied_bytes, before.adapter.copied_bytes);
     auto failed = sqlito::Connection::open(":memory:"_str);
@@ -144,21 +153,29 @@ TEST(SqliteMemory, ReallocOomPreservesDataAndFailedOpenReleasesLease) {
 TEST(SqliteMemory, MovingReallocPreservesUsableCapacityAfterInPlaceShrink) {
     ASSERT_EQ(sqlite3_shutdown(), SQLITE_OK);
     auto  owner    = sqlito::MemoryRuntime::create().unwrap();
-    auto* original = static_cast<unsigned char*>(sqlite3_malloc(87368));
+    auto* original = sqlite3_malloc(87368);
     ASSERT_NE(original, nullptr);
     auto  capacity = sqlite3_msize(original);
-    auto* shrunk   = static_cast<unsigned char*>(sqlite3_realloc(original, 1024));
+    auto* shrunk   = sqlite3_realloc(original, 1024);
     ASSERT_NE(shrunk, nullptr);
     EXPECT_EQ(shrunk, original);
     EXPECT_EQ(sqlite3_msize(shrunk), capacity);
     auto before = owner.snapshot();
-    for (sqlite3_uint64 i = 0; i < capacity; ++i) shrunk[i] = static_cast<unsigned char>(i % 251);
-    auto* grown = static_cast<unsigned char*>(sqlite3_realloc64(shrunk, capacity + 32768));
+    {
+        auto buffer = sqlite_buffer(shrunk, usize(capacity));
+        for (usize i {}; i < buffer.len(); ++i)
+            buffer[i] = static_cast<unsigned char>((i % usize(251)).to_primitive());
+    }
+    auto* grown = sqlite3_realloc64(shrunk, capacity + 32768);
     ASSERT_NE(grown, nullptr);
     EXPECT_NE(grown, shrunk);
     bool preserved = true;
-    for (sqlite3_uint64 i = 0; i < capacity; ++i)
-        if (grown[i] != static_cast<unsigned char>(i % 251)) preserved = false;
+    {
+        auto buffer = sqlite_buffer(grown, usize(capacity));
+        for (usize i {}; i < buffer.len(); ++i)
+            if (buffer[i] != static_cast<unsigned char>((i % usize(251)).to_primitive()))
+                preserved = false;
+    }
     EXPECT_TRUE(preserved);
     auto after = owner.snapshot();
     EXPECT_EQ(after.adapter.moved_reallocations, before.adapter.moved_reallocations + usize(1));
@@ -277,16 +294,15 @@ TEST(SqliteMemory, PoolIsThreadSafeWithoutSqliteMemoryStatusSerialization) {
         for (unsigned i = 0; i < 4; ++i) {
             threads.push(rstd::thread::spawn([] {
                              for (unsigned j = 0; j < 128; ++j) {
-                                 auto* bytes = static_cast<unsigned char*>(sqlite3_malloc(65552));
+                                 auto* bytes = sqlite3_malloc(65552);
                                  if (! bytes) return false;
-                                 bytes[0] = 81;
-                                 auto* grown =
-                                     static_cast<unsigned char*>(sqlite3_realloc(bytes, 87368));
+                                 sqlite_buffer(bytes, usize(1))[usize()] = 81;
+                                 auto* grown = sqlite3_realloc(bytes, 87368);
                                  if (! grown) {
                                      sqlite3_free(bytes);
                                      return false;
                                  }
-                                 bool valid = grown[0] == 81;
+                                 bool valid = sqlite_buffer(grown, usize(1))[usize()] == 81;
                                  sqlite3_free(grown);
                                  if (! valid) return false;
                              }

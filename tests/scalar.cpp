@@ -13,7 +13,7 @@ auto observing_scalar(rstd::sync::Arc<ScalarObservations> seen) -> sqlito::Scala
         [seen = rstd::move(seen)](const sqlito::ScalarInput& input) noexcept
             -> Result<Option<String>, sqlito::CallbackFailure> {
             auto observations = seen->lock().unwrap();
-            auto value = input.value();
+            const auto value        = input.value();
             if (value.is_none()) {
                 observations->null_value = true;
                 return Ok<Option<String>>(None());
@@ -120,20 +120,21 @@ TEST(Scalar, ReplacementAndActiveStatement) {
 }
 
 struct ScalarDropOnce {
-    int* count;
-    explicit ScalarDropOnce(int& value): count(&value) {}
+    rstd::sync::Arc<rstd::sync::Mutex<int>> count;
+    explicit ScalarDropOnce(rstd::sync::Arc<rstd::sync::Mutex<int>> value)
+        : count(rstd::move(value)) {}
     ScalarDropOnce(const ScalarDropOnce&) = delete;
-    ScalarDropOnce(ScalarDropOnce&& other) noexcept: count(rstd::exchange(other.count, nullptr)) {}
+    ScalarDropOnce(ScalarDropOnce&&) noexcept = default;
     ~ScalarDropOnce() {
-        if (count) ++*count;
+        if (count) ++*count->lock().unwrap();
     }
 };
 TEST(Scalar, InvalidLongNameReleasesCapturedResourcesOnce) {
     auto db       = sqlito::Connection::open(":memory:"_str).unwrap();
-    int  dropped  = 0;
+    auto dropped  = rstd::sync::Arc<rstd::sync::Mutex<int>>::make(0);
     auto victim   = db.prepare("SELECT 1"_str).unwrap();
     auto function = sqlito::ScalarFunction::make(
-        [resource = ScalarDropOnce(dropped),
+        [resource = ScalarDropOnce(dropped.clone()),
          victim   = rstd::move(victim)](const sqlito::ScalarInput&) mutable noexcept
             -> Result<Option<String>, sqlito::CallbackFailure> {
             return Ok(Some(String::make("unused"_str)));
@@ -143,12 +144,12 @@ TEST(Scalar, InvalidLongNameReleasesCapturedResourcesOnce) {
             "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"_str),
         rstd::move(function));
     ASSERT_TRUE(result.is_err());
-    EXPECT_EQ(dropped, 1);
+    EXPECT_EQ(*dropped->lock().unwrap(), 1);
     EXPECT_TRUE(db.idle());
     auto check = db.prepare("SELECT 42"_str).unwrap();
     ASSERT_EQ(check.step().unwrap(), sqlito::Step::Row);
     EXPECT_EQ(*check.integer(usize()).unwrap(), i64(42));
-    EXPECT_EQ(dropped, 1);
+    EXPECT_EQ(*dropped->lock().unwrap(), 1);
 }
 
 struct ScalarDrop {
@@ -156,14 +157,15 @@ struct ScalarDrop {
     rstd::sync::Mutex<Option<sqlito::Transaction>> transaction { None() };
 };
 TEST(Scalar, ReentryCannotAcquireConnectionDuringCallback) {
-    auto db = sqlito::Connection::open(":memory:"_str).unwrap();
-    auto function =
-        sqlito::ScalarFunction::make([&db](const sqlito::ScalarInput&) noexcept
-                                         -> Result<Option<String>, sqlito::CallbackFailure> {
-            auto nested = db.prepare("SELECT 1"_str);
-            if (nested.is_ok() || nested.unwrap_err().kind() != sqlito::ErrorKind::State)
+    auto db       = sqlito::Connection::open(":memory:"_str).unwrap();
+    auto nested   = db.prepare("SELECT 1"_str).unwrap();
+    auto function = sqlito::ScalarFunction::make(
+        [nested = rstd::move(nested)](const sqlito::ScalarInput&) mutable noexcept
+            -> Result<Option<String>, sqlito::CallbackFailure> {
+            auto result = nested.step();
+            if (result.is_ok() || result.unwrap_err().kind() != sqlito::ErrorKind::State)
                 return Err(sqlito::CallbackFailure {
-                    sqlito::ErrorKind::State, 0, String::make("unexpected nested prepare"_str) });
+                    sqlito::ErrorKind::State, 0, String::make("unexpected nested step"_str) });
             return Ok(Some(String::make("occupied"_str)));
         });
     auto owner =

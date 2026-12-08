@@ -62,7 +62,7 @@ public:
     // Capture owned inputs; return owned data, never session handles or borrowed
     // views.
     template<class F>
-    auto submit(F function)
+    auto submit(F function [[safety::retains]])
         -> Result<Operation<typename decltype(function(rstd::declval<Connection&>()))::value_type>,
                   Error> {
         using Output  = decltype(function(rstd::declval<Connection&>()));

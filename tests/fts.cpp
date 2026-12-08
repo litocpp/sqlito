@@ -6,7 +6,7 @@ using namespace rstd::prelude;
 using namespace rstd::literals;
 
 auto simple_factory() -> sqlito::FtsFactory {
-    return sqlito::FtsFactory::make([](slice<sqlito::FtsArgument> args) noexcept
+    return sqlito::FtsFactory::make([](const sqlito::FtsArguments& args) noexcept
                                         -> Result<sqlito::FtsTokenizer, sqlito::FtsFailure> {
         if (! args.is_empty())
             return Err(sqlito::FtsFailure {
@@ -36,6 +36,36 @@ TEST(Fts, RegistrationOwnerAndConnectionIsolation) {
     EXPECT_TRUE(
         other.execute_batch("CREATE VIRTUAL TABLE docs USING fts5(text, tokenize='whole')"_str)
             .is_err());
+}
+
+TEST(Fts, FactoryCanCopyArgumentIntoTokenizer) {
+    auto db = sqlito::Connection::open(":memory:"_str).unwrap();
+    auto factory =
+        sqlito::FtsFactory::make([](const sqlito::FtsArguments& args) noexcept
+                                     -> Result<sqlito::FtsTokenizer, sqlito::FtsFailure> {
+            if (args.len() != usize(1))
+                return Err(sqlito::FtsFailure {
+                    sqlito::ErrorKind::Input, 0, String::make("expected one argument"_str) });
+            auto word = String::make(rstd::str_::from_utf8(args.bytes(usize())).unwrap());
+            return Ok(sqlito::FtsTokenizer::make(
+                [word = rstd::move(word)](
+                    const sqlito::FtsInput& input,
+                    sqlito::FtsTokenSink&   sink) noexcept -> Result<empty, sqlito::FtsFailure> {
+                    return sink.emit(word.as_str().as_bytes(), usize(), input.text().len());
+                }));
+        });
+    auto registration =
+        db.register_or_replace_fts5_tokenizer(String::make("fixed"_str), rstd::move(factory))
+            .unwrap();
+    ASSERT_TRUE(
+        db.execute_batch("CREATE VIRTUAL TABLE docs USING fts5(text, tokenize='fixed marker');"
+                         "INSERT INTO docs VALUES('input');"
+                         "CREATE VIRTUAL TABLE terms USING fts5vocab(docs, 'row')"_str)
+            .is_ok());
+    auto query = db.prepare("SELECT term FROM terms"_str).unwrap();
+    ASSERT_EQ(query.step().unwrap(), sqlito::Step::Row);
+    EXPECT_EQ(query.text(usize()).unwrap()->as_str(), "marker"_str);
+    EXPECT_EQ(query.step().unwrap(), sqlito::Step::Done);
 }
 
 TEST(Fts, DroppingOwnerMakesFurtherCallbacksFail) {
@@ -78,7 +108,7 @@ struct DropResources {
 };
 auto dropping_factory(rstd::sync::Arc<DropResources> resources) -> sqlito::FtsFactory {
     return sqlito::FtsFactory::make(
-        [resources = rstd::move(resources)](slice<sqlito::FtsArgument>) noexcept
+        [resources = rstd::move(resources)](const sqlito::FtsArguments&) noexcept
             -> Result<sqlito::FtsTokenizer, sqlito::FtsFailure> {
             return Ok(sqlito::FtsTokenizer::make(
                 [resources = resources.clone()](
@@ -134,7 +164,7 @@ struct OldTransactions {
 };
 auto transaction_factory(rstd::sync::Arc<OldTransactions> resources) -> sqlito::FtsFactory {
     return sqlito::FtsFactory::make(
-        [resources = rstd::move(resources)](slice<sqlito::FtsArgument>) noexcept
+        [resources = rstd::move(resources)](const sqlito::FtsArguments&) noexcept
             -> Result<sqlito::FtsTokenizer, sqlito::FtsFailure> {
             return Ok(sqlito::FtsTokenizer::make(
                 [resources = resources.clone()](
@@ -213,7 +243,7 @@ TEST(Fts, OwnerReleasedInsideCallbackKeepsLeaseUntilReturn) {
         *value     = Some(rstd::move(victim));
     }
     auto factory =
-        sqlito::FtsFactory::make([shared = shared.clone()](slice<sqlito::FtsArgument>) noexcept
+        sqlito::FtsFactory::make([shared = shared.clone()](const sqlito::FtsArguments&) noexcept
                                      -> Result<sqlito::FtsTokenizer, sqlito::FtsFailure> {
             return Ok(sqlito::FtsTokenizer::make(
                 [shared = shared.clone()](
@@ -250,7 +280,7 @@ TEST(Fts, SqliteAndCallbackErrorsSurviveDeferredRollback) {
     auto db        = sqlito::Connection::open(":memory:"_str).unwrap();
     auto resources = rstd::sync::Arc<DropResources>::make();
     auto factory   = sqlito::FtsFactory::make(
-        [resources = resources.clone()](slice<sqlito::FtsArgument>) noexcept
+        [resources = resources.clone()](const sqlito::FtsArguments&) noexcept
             -> Result<sqlito::FtsTokenizer, sqlito::FtsFailure> {
             return Ok(sqlito::FtsTokenizer::make(
                 [resources = resources.clone()](
@@ -300,7 +330,7 @@ TEST(Fts, ExternalOwnerReleaseDefersCapturedStatementAcrossThreads) {
     auto db      = sqlito::Connection::open(":memory:"_str).unwrap();
     auto started = rstd::sync::Arc<ThreadStart>::make();
     auto blocker_factory =
-        sqlito::FtsFactory::make([started = started.clone()](slice<sqlito::FtsArgument>) noexcept
+        sqlito::FtsFactory::make([started = started.clone()](const sqlito::FtsArguments&) noexcept
                                      -> Result<sqlito::FtsTokenizer, sqlito::FtsFailure> {
             return Ok(sqlito::FtsTokenizer::make(
                 [started = started.clone()](
@@ -324,7 +354,7 @@ TEST(Fts, ExternalOwnerReleaseDefersCapturedStatementAcrossThreads) {
             .is_ok());
     auto victim  = db.prepare("SELECT 1"_str).unwrap();
     auto factory = sqlito::FtsFactory::make(
-        [victim = rstd::move(victim)](slice<sqlito::FtsArgument>) mutable noexcept
+        [victim = rstd::move(victim)](const sqlito::FtsArguments&) mutable noexcept
             -> Result<sqlito::FtsTokenizer, sqlito::FtsFailure> {
             return Ok(sqlito::FtsTokenizer::make(
                 [](const sqlito::FtsInput& input,
@@ -367,7 +397,7 @@ TEST(Fts, ModesAndBoundedInputBytes) {
     auto db    = sqlito::Connection::open(":memory:"_str).unwrap();
     auto modes = rstd::sync::Arc<rstd::sync::Mutex<Modes>>::make(Modes {});
     auto factory =
-        sqlito::FtsFactory::make([modes = modes.clone()](slice<sqlito::FtsArgument>) noexcept
+        sqlito::FtsFactory::make([modes = modes.clone()](const sqlito::FtsArguments&) noexcept
                                      -> Result<sqlito::FtsTokenizer, sqlito::FtsFailure> {
             return Ok(sqlito::FtsTokenizer::make(
                 [modes = modes.clone()](
@@ -410,7 +440,7 @@ TEST(Fts, ModesAndBoundedInputBytes) {
 TEST(Fts, IgnoredInvalidTokenStillStopsOperation) {
     auto db = sqlito::Connection::open(":memory:"_str).unwrap();
     auto factory =
-        sqlito::FtsFactory::make([](slice<sqlito::FtsArgument>) noexcept
+        sqlito::FtsFactory::make([](const sqlito::FtsArguments&) noexcept
                                      -> Result<sqlito::FtsTokenizer, sqlito::FtsFailure> {
             return Ok(sqlito::FtsTokenizer::make(
                 [](const sqlito::FtsInput& input,
@@ -436,7 +466,7 @@ TEST(Fts, TokenRangesMustBeInInputOrder) {
     for (bool reversed : { false, true }) {
         auto db = sqlito::Connection::open(":memory:"_str).unwrap();
         auto factory =
-            sqlito::FtsFactory::make([reversed](slice<sqlito::FtsArgument>) noexcept
+            sqlito::FtsFactory::make([reversed](const sqlito::FtsArguments&) noexcept
                                          -> Result<sqlito::FtsTokenizer, sqlito::FtsFailure> {
                 return Ok(sqlito::FtsTokenizer::make(
                     [reversed](const sqlito::FtsInput& input, sqlito::FtsTokenSink& sink) noexcept
@@ -474,7 +504,7 @@ TEST(Fts, TokenRangesMustBeInInputOrder) {
 TEST(Fts, ZeroLengthTokenIsPassedToSqlite) {
     auto db = sqlito::Connection::open(":memory:"_str).unwrap();
     auto factory =
-        sqlito::FtsFactory::make([](slice<sqlito::FtsArgument>) noexcept
+        sqlito::FtsFactory::make([](const sqlito::FtsArguments&) noexcept
                                      -> Result<sqlito::FtsTokenizer, sqlito::FtsFailure> {
             return Ok(sqlito::FtsTokenizer::make(
                 [](const sqlito::FtsInput&,
@@ -500,7 +530,7 @@ TEST(Fts, CancellationFromTokenizerPropagates) {
     auto db     = sqlito::Connection::open(":memory:"_str).unwrap();
     auto cancel = sqlito::Cancellation::make();
     auto factory =
-        sqlito::FtsFactory::make([cancel = cancel.clone()](slice<sqlito::FtsArgument>) noexcept
+        sqlito::FtsFactory::make([cancel = cancel.clone()](const sqlito::FtsArguments&) noexcept
                                      -> Result<sqlito::FtsTokenizer, sqlito::FtsFailure> {
             return Ok(sqlito::FtsTokenizer::make(
                 [cancel = cancel.clone()](
@@ -538,7 +568,7 @@ TEST(Fts, FactoryErrorDoesNotLeakToNextOperation) {
     }
     auto db = sqlito::Connection::open(name).unwrap();
     auto factory =
-        sqlito::FtsFactory::make([](slice<sqlito::FtsArgument>) noexcept
+        sqlito::FtsFactory::make([](const sqlito::FtsArguments&) noexcept
                                      -> Result<sqlito::FtsTokenizer, sqlito::FtsFailure> {
             return Err(sqlito::FtsFailure {
                 sqlito::ErrorKind::Input, 23, String::make("factory failed"_str) });
