@@ -7,26 +7,29 @@ using namespace rstd::literals;
 struct SeenScalar {
     bool null_value {}, empty_value {}, embedded_nul {}, invalid_utf8 {}, converted_integer {};
 };
-auto observing_scalar(rstd::sync::Arc<SeenScalar> seen) -> sqlito::ScalarFunction {
+using ScalarObservations = rstd::sync::Mutex<SeenScalar>;
+auto observing_scalar(rstd::sync::Arc<ScalarObservations> seen) -> sqlito::ScalarFunction {
     return sqlito::ScalarFunction::make(
         [seen = rstd::move(seen)](const sqlito::ScalarInput& input) noexcept
             -> Result<Option<String>, sqlito::CallbackFailure> {
+            auto observations = seen->lock().unwrap();
             auto value = input.value();
             if (value.is_none()) {
-                seen->null_value = true;
+                observations->null_value = true;
                 return Ok<Option<String>>(None());
             }
             auto bytes = *value;
             if (bytes.is_empty()) {
-                seen->empty_value = true;
+                observations->empty_value = true;
                 return Ok(Some(String::make(""_str)));
             }
-            if (bytes.len() == usize(3) && bytes[usize(1)] == u8()) seen->embedded_nul = true;
+            if (bytes.len() == usize(3) && bytes[usize(1)] == u8())
+                observations->embedded_nul = true;
             if (bytes.len() == usize(3) && bytes[usize()] == u8('1'))
-                seen->converted_integer = true;
+                observations->converted_integer = true;
             auto text = rstd::str_::from_utf8(bytes);
             if (text.is_err()) {
-                seen->invalid_utf8 = true;
+                observations->invalid_utf8 = true;
                 return Ok(Some(String::make("invalid"_str)));
             }
             return Ok(Some(String::make(*text)));
@@ -35,7 +38,7 @@ auto observing_scalar(rstd::sync::Arc<SeenScalar> seen) -> sqlito::ScalarFunctio
 
 TEST(Scalar, BoundedValuesNullAndOwnedResult) {
     auto db    = sqlito::Connection::open(":memory:"_str).unwrap();
-    auto seen  = rstd::sync::Arc<SeenScalar>::make();
+    auto seen  = rstd::sync::Arc<ScalarObservations>::make(SeenScalar {});
     auto owner = db.register_or_replace_scalar_function(
                        String::make("observe"_str), observing_scalar(seen.clone()), true)
                      .unwrap();
@@ -51,17 +54,20 @@ TEST(Scalar, BoundedValuesNullAndOwnedResult) {
     EXPECT_EQ(stmt.text(usize(3)).unwrap()->as_str(), "invalid"_str);
     EXPECT_EQ(stmt.text(usize(4)).unwrap()->as_str(), "123"_str);
     EXPECT_EQ(stmt.text(usize(5)).unwrap()->as_str(), ""_str);
-    EXPECT_TRUE(seen->null_value);
-    EXPECT_TRUE(seen->empty_value);
-    EXPECT_TRUE(seen->embedded_nul);
-    EXPECT_TRUE(seen->invalid_utf8);
-    EXPECT_TRUE(seen->converted_integer);
+    {
+        auto observations = seen->lock().unwrap();
+        EXPECT_TRUE(observations->null_value);
+        EXPECT_TRUE(observations->empty_value);
+        EXPECT_TRUE(observations->embedded_nul);
+        EXPECT_TRUE(observations->invalid_utf8);
+        EXPECT_TRUE(observations->converted_integer);
+    }
     ASSERT_EQ(stmt.step().unwrap(), sqlito::Step::Done);
 }
 
 TEST(Scalar, DeterministicFlagAndExpiredOwner) {
     auto                               db   = sqlito::Connection::open(":memory:"_str).unwrap();
-    auto                               seen = rstd::sync::Arc<SeenScalar>::make();
+    auto seen = rstd::sync::Arc<ScalarObservations>::make(SeenScalar {});
     Option<sqlito::ScalarRegistration> owner =
         Some(db.register_or_replace_scalar_function(
                    String::make("observe"_str), observing_scalar(seen.clone()), true)
@@ -87,7 +93,7 @@ TEST(Scalar, DeterministicFlagAndExpiredOwner) {
 
 TEST(Scalar, ReplacementAndActiveStatement) {
     auto db   = sqlito::Connection::open(":memory:"_str).unwrap();
-    auto seen = rstd::sync::Arc<SeenScalar>::make();
+    auto seen = rstd::sync::Arc<ScalarObservations>::make(SeenScalar {});
     auto old  = db.register_or_replace_scalar_function(String::make("observe"_str),
                                                        observing_scalar(seen.clone()))
                     .unwrap();
@@ -149,6 +155,26 @@ struct ScalarDrop {
     rstd::sync::Mutex<Option<sqlito::Statement>>   statement { None() };
     rstd::sync::Mutex<Option<sqlito::Transaction>> transaction { None() };
 };
+TEST(Scalar, ReentryCannotAcquireConnectionDuringCallback) {
+    auto db = sqlito::Connection::open(":memory:"_str).unwrap();
+    auto function =
+        sqlito::ScalarFunction::make([&db](const sqlito::ScalarInput&) noexcept
+                                         -> Result<Option<String>, sqlito::CallbackFailure> {
+            auto nested = db.prepare("SELECT 1"_str);
+            if (nested.is_ok() || nested.unwrap_err().kind() != sqlito::ErrorKind::State)
+                return Err(sqlito::CallbackFailure {
+                    sqlito::ErrorKind::State, 0, String::make("unexpected nested prepare"_str) });
+            return Ok(Some(String::make("occupied"_str)));
+        });
+    auto owner =
+        db.register_or_replace_scalar_function(String::make("reenter"_str), rstd::move(function))
+            .unwrap();
+    auto query = db.prepare("SELECT reenter('value')"_str).unwrap();
+    ASSERT_EQ(query.step().unwrap(), sqlito::Step::Row);
+    EXPECT_EQ(query.text(usize()).unwrap()->as_str(), "occupied"_str);
+    ASSERT_EQ(query.step().unwrap(), sqlito::Step::Done);
+    EXPECT_TRUE(db.prepare("SELECT 1"_str).is_ok());
+}
 TEST(Scalar, CallbackReleaseDefersResourcesAndRollsBack) {
     auto db    = sqlito::Connection::open(":memory:"_str).unwrap();
     auto state = rstd::sync::Arc<ScalarDrop>::make();

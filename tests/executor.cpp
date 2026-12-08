@@ -9,7 +9,7 @@ struct Gate {
     };
     rstd::sync::Mutex<Fields> fields { Fields {} };
     rstd::sync::Condvar       changed;
-    void                      enter() {
+    void                      enter() const {
         auto guard     = fields.lock().unwrap();
         guard->started = true;
         changed.notify_all();
@@ -17,13 +17,13 @@ struct Gate {
             return ! value.released;
         });
     }
-    void wait_started() {
+    void wait_started() const {
         auto guard = fields.lock().unwrap();
         changed.wait_while(guard, [](const Fields& value) {
             return ! value.started;
         });
     }
-    void release() {
+    void release() const {
         {
             auto guard      = fields.lock().unwrap();
             guard->released = true;

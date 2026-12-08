@@ -11,6 +11,7 @@ using Ordering   = rstd::sync::atomic::Ordering;
 namespace sqlito
 {
 struct Database;
+struct DatabaseState;
 struct BlobNode;
 struct StatementNode;
 } // namespace sqlito
@@ -117,15 +118,16 @@ using ScalarFunction = alloc::boxed::Box<
 namespace sqlito
 {
 struct FtsTokenOwner {
-    FtsTokenizer tokenizer;
+    rstd::sync::Mutex<FtsTokenizer> tokenizer;
+    explicit FtsTokenOwner(FtsTokenizer value): tokenizer(rstd::move(value)) {}
 };
 struct FtsOwner {
-    FtsFactory                      factory;
-    Vec<Option<Arc<FtsTokenOwner>>> instances;
+    rstd::sync::Mutex<FtsFactory>                      factory;
+    rstd::sync::Mutex<Vec<Option<Arc<FtsTokenOwner>>>> instances;
     explicit FtsOwner(FtsFactory value): factory(rstd::move(value)) {}
 };
 struct ScalarOwner {
-    ScalarFunction function;
+    rstd::sync::Mutex<ScalarFunction> function;
     explicit ScalarOwner(ScalarFunction value): function(rstd::move(value)) {}
 };
 } // namespace sqlito
@@ -162,18 +164,18 @@ export namespace sqlito
 {
 class FtsTokenSink {
     friend struct FtsAdapter;
-    Database& database_;
-    void*     context_;
+    Option<const Cancellation&> cancel_;
+    void*                       context_;
     int (*emit_)(void*, int, const char*, int, int, int);
     usize              input_size_;
     usize              previous_start_ {};
     bool               emitted_ {};
     Option<FtsFailure> failure_;
-    FtsTokenSink(Database& database,
-                 void*     context,
+    FtsTokenSink(Option<const Cancellation&> cancel,
+                 void*                       context,
                  int (*emit)(void*, int, const char*, int, int, int),
                  usize input_size)
-        : database_(database), context_(context), emit_(emit), input_size_(input_size) {}
+        : cancel_(cancel), context_(context), emit_(emit), input_size_(input_size) {}
 
 public:
     // Offsets are byte positions in the original input, with nondecreasing
@@ -205,7 +207,7 @@ class Blob {
          alloc::boxed::Box<BlobNode> node,
          unsigned long long          token,
          BlobMode                    mode);
-    auto        ready() -> Result<empty, Error>;
+    auto        ready(DatabaseState& db) -> Result<empty, Error>;
     auto        range(usize count, usize offset) const -> Result<empty, Error>;
     static auto open_owned(const Arc<Database>& database,
                            ref<str>             schema,
@@ -249,9 +251,9 @@ class Statement {
               sqlite3_stmt*                    stmt,
               alloc::boxed::Box<StatementNode> node,
               unsigned long long               token);
-    auto binding(usize index) -> Result<int, Error>;
-    auto bound(usize index, int code) -> Result<empty, Error>;
-    auto column(usize index) -> Result<int, Error>;
+    auto binding(DatabaseState& db, usize index) -> Result<int, Error>;
+    auto bound(const DatabaseState& db, usize index, int code) -> Result<empty, Error>;
+    auto column(DatabaseState& db, usize index) -> Result<int, Error>;
 
 public:
     Statement(const Statement&)                    = delete;
@@ -353,7 +355,7 @@ class Transaction {
     Arc<Database>      database_;
     unsigned long long token_ {};
     Transaction(Arc<Database> db, unsigned long long token);
-    auto finish(const char* sql) -> Result<empty, Error>;
+    auto finish(DatabaseState& db, const char* sql) -> Result<empty, Error>;
     void release();
 
 public:

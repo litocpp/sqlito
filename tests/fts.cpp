@@ -129,7 +129,8 @@ TEST(Fts, CallbackReleasesStatementAndTransactionWithoutReentry) {
 struct OldTransactions {
     rstd::sync::Mutex<Option<sqlito::Transaction>> old { None() };
     rstd::sync::Mutex<Option<sqlito::Transaction>> current { None() };
-    bool                                           old_last {};
+    bool                                           old_last;
+    explicit OldTransactions(bool old_last): old_last(old_last) {}
 };
 auto transaction_factory(rstd::sync::Arc<OldTransactions> resources) -> sqlito::FtsFactory {
     return sqlito::FtsFactory::make(
@@ -166,8 +167,7 @@ auto transaction_factory(rstd::sync::Arc<OldTransactions> resources) -> sqlito::
 TEST(Fts, StaleTransactionCannotOverrideCurrentRollback) {
     for (bool old_last : { false, true }) {
         auto db             = sqlito::Connection::open(":memory:"_str).unwrap();
-        auto resources      = rstd::sync::Arc<OldTransactions>::make();
-        resources->old_last = old_last;
+        auto resources      = rstd::sync::Arc<OldTransactions>::make(old_last);
         auto registration =
             db.register_or_replace_fts5_tokenizer(String::make("dropper"_str),
                                                   transaction_factory(resources.clone()))
@@ -365,7 +365,7 @@ struct Modes {
 };
 TEST(Fts, ModesAndBoundedInputBytes) {
     auto db    = sqlito::Connection::open(":memory:"_str).unwrap();
-    auto modes = rstd::sync::Arc<Modes>::make();
+    auto modes = rstd::sync::Arc<rstd::sync::Mutex<Modes>>::make(Modes {});
     auto factory =
         sqlito::FtsFactory::make([modes = modes.clone()](slice<sqlito::FtsArgument>) noexcept
                                      -> Result<sqlito::FtsTokenizer, sqlito::FtsFailure> {
@@ -373,14 +373,15 @@ TEST(Fts, ModesAndBoundedInputBytes) {
                 [modes = modes.clone()](
                     const sqlito::FtsInput& input,
                     sqlito::FtsTokenSink&   sink) noexcept -> Result<empty, sqlito::FtsFailure> {
-                    if (input.mode() == sqlito::FtsMode::Document) ++modes->documents;
-                    if (input.mode() == sqlito::FtsMode::Query) ++modes->queries;
-                    if (input.mode() == sqlito::FtsMode::QueryPrefix) ++modes->prefixes;
+                    auto seen = modes->lock().unwrap();
+                    if (input.mode() == sqlito::FtsMode::Document) ++seen->documents;
+                    if (input.mode() == sqlito::FtsMode::Query) ++seen->queries;
+                    if (input.mode() == sqlito::FtsMode::QueryPrefix) ++seen->prefixes;
                     auto bytes = input.text();
                     if (bytes.len() == usize(3) && bytes[usize(1)] == u8())
-                        modes->embedded_nul = true;
+                        seen->embedded_nul = true;
                     if (bytes.len() == usize(1) && bytes[usize()] == u8(128))
-                        modes->invalid_utf8 = true;
+                        seen->invalid_utf8 = true;
                     if (bytes.is_empty()) return Ok(empty {});
                     return sink.emit(bytes, usize(), bytes.len());
                 }));
@@ -398,11 +399,12 @@ TEST(Fts, ModesAndBoundedInputBytes) {
     ASSERT_TRUE(db.execute_batch("SELECT rowid FROM docs WHERE docs MATCH 'alpha';"
                                  "SELECT rowid FROM docs WHERE docs MATCH 'alph*';"_str)
                     .is_ok());
-    EXPECT_TRUE(modes->documents >= usize(3));
-    EXPECT_TRUE(modes->queries >= usize(1));
-    EXPECT_TRUE(modes->prefixes >= usize(1));
-    EXPECT_TRUE(modes->embedded_nul);
-    EXPECT_TRUE(modes->invalid_utf8);
+    auto seen = modes->lock().unwrap();
+    EXPECT_TRUE(seen->documents >= usize(3));
+    EXPECT_TRUE(seen->queries >= usize(1));
+    EXPECT_TRUE(seen->prefixes >= usize(1));
+    EXPECT_TRUE(seen->embedded_nul);
+    EXPECT_TRUE(seen->invalid_utf8);
 }
 
 TEST(Fts, IgnoredInvalidTokenStillStopsOperation) {

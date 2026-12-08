@@ -31,7 +31,7 @@ struct WorkerState {
     Mutex<Queue> queue;
     Condvar      wake;
     explicit WorkerState(usize capacity): queue(Queue { capacity }) {}
-    void stop() {
+    void stop() const {
         {
             auto q      = queue.lock().unwrap();
             q->stopping = true;

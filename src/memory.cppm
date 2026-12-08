@@ -43,17 +43,17 @@ namespace sqlito
 using MemoryUpstream = Arc<VirtualMemoryAllocator>;
 struct MemoryState;
 struct MemoryRegistry {
-    MemoryState*              active {};
+    const MemoryState*        active {};
     Option<Weak<MemoryState>> owner;
 };
 Mutex<MemoryRegistry> memory_registry;
-Atomic<MemoryState*>  memory_target { nullptr };
+Atomic<const MemoryState*> memory_target { nullptr };
 
 struct MemoryState {
     MemoryUpstream      upstream;
     SharedPoolAllocator pool;
     sqlite3_mem_methods previous {};
-    usize               leases {};
+    mutable usize       leases {}; // Guarded by memory_registry.
     usize               control_bytes, control_layout_bytes;
     Atomic<usize>       moved_reallocations {}, copied_bytes {};
     explicit MemoryState(MemoryUpstream      source,
@@ -64,11 +64,12 @@ struct MemoryState {
           pool(rstd::move(value)),
           control_bytes(mapped),
           control_layout_bytes(layout) {}
-    auto shutdown(MemoryRegistry& registry) noexcept -> int {
+    auto shutdown(MemoryRegistry& registry) const noexcept -> int {
         if (registry.active != this) return SQLITE_OK;
         int code = sqlite3_shutdown();
         if (code != SQLITE_OK) return code;
-        code = sqlite3_config(SQLITE_CONFIG_MALLOC, &previous);
+        auto restore = previous;
+        code         = sqlite3_config(SQLITE_CONFIG_MALLOC, &restore);
         if (code != SQLITE_OK) return code;
         memory_target.store(nullptr, Ordering::Release);
         registry.active = nullptr;
@@ -81,11 +82,11 @@ struct MemoryState {
     }
 };
 
-auto active_memory_state() noexcept -> Option<mut_ref<MemoryState>> {
+auto active_memory_state() noexcept -> Option<ref<MemoryState>> {
     auto* state = memory_target.load(Ordering::Acquire);
     if (! state) return None();
     // SQLite may invoke the allocator only between installation and shutdown.
-    [[unsafe]] { return Some(mut_ref<MemoryState>::from_ref(*state)); }
+    [[unsafe]] { return Some(ref<MemoryState>::from_ref(*state)); }
 }
 auto memory_layout(usize size) noexcept -> Layout {
     return Layout::from_size_align(size, usize(16)).unwrap();
@@ -257,11 +258,11 @@ public:
         auto registry = memory_registry.lock().unwrap_unchecked();
         if (registry->active)
             return Err(error(ErrorKind::Busy, "SQLite memory runtime is already installed"_str));
-        int code = sqlite3_config(SQLITE_CONFIG_GETMALLOC, &owner->previous);
+        int code = sqlite3_config(SQLITE_CONFIG_GETMALLOC, &owner.get_mut().unwrap()->previous);
         if (code != SQLITE_OK)
             return Err(error(ErrorKind::State, "SQLite is already initialized"_str));
         sqlite3_mem_methods methods { memory_malloc,  memory_free, memory_realloc,  memory_size,
-                                      memory_roundup, memory_init, memory_shutdown, &*owner };
+                                      memory_roundup, memory_init, memory_shutdown, nullptr };
         code = sqlite3_config(SQLITE_CONFIG_MALLOC, &methods);
         if (code != SQLITE_OK) return Err(database_error(nullptr, code));
         registry->active = &*owner;
