@@ -196,8 +196,8 @@ auto transaction_factory(rstd::sync::Arc<OldTransactions> resources) -> sqlito::
 }
 TEST(Fts, StaleTransactionCannotOverrideCurrentRollback) {
     for (bool old_last : { false, true }) {
-        auto db             = sqlito::Connection::open(":memory:"_str).unwrap();
-        auto resources      = rstd::sync::Arc<OldTransactions>::make(old_last);
+        auto db        = sqlito::Connection::open(":memory:"_str).unwrap();
+        auto resources = rstd::sync::Arc<OldTransactions>::make(old_last);
         auto registration =
             db.register_or_replace_fts5_tokenizer(String::make("dropper"_str),
                                                   transaction_factory(resources.clone()))

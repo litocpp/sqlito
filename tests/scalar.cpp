@@ -12,7 +12,7 @@ auto observing_scalar(rstd::sync::Arc<ScalarObservations> seen) -> sqlito::Scala
     return sqlito::ScalarFunction::make(
         [seen = rstd::move(seen)](const sqlito::ScalarInput& input) noexcept
             -> Result<Option<String>, sqlito::CallbackFailure> {
-            auto observations = seen->lock().unwrap();
+            auto       observations = seen->lock().unwrap();
             const auto value        = input.value();
             if (value.is_none()) {
                 observations->null_value = true;
@@ -66,7 +66,7 @@ TEST(Scalar, BoundedValuesNullAndOwnedResult) {
 }
 
 TEST(Scalar, DeterministicFlagAndExpiredOwner) {
-    auto                               db   = sqlito::Connection::open(":memory:"_str).unwrap();
+    auto db   = sqlito::Connection::open(":memory:"_str).unwrap();
     auto seen = rstd::sync::Arc<ScalarObservations>::make(SeenScalar {});
     Option<sqlito::ScalarRegistration> owner =
         Some(db.register_or_replace_scalar_function(
@@ -123,7 +123,7 @@ struct ScalarDropOnce {
     rstd::sync::Arc<rstd::sync::Mutex<int>> count;
     explicit ScalarDropOnce(rstd::sync::Arc<rstd::sync::Mutex<int>> value)
         : count(rstd::move(value)) {}
-    ScalarDropOnce(const ScalarDropOnce&) = delete;
+    ScalarDropOnce(const ScalarDropOnce&)     = delete;
     ScalarDropOnce(ScalarDropOnce&&) noexcept = default;
     ~ScalarDropOnce() {
         if (count) ++*count->lock().unwrap();

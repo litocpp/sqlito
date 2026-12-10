@@ -1,3 +1,14 @@
+<release version="0.1.2" date="2026-12-11">
+  <description>
+    <ul>
+      <li>Keep prepared statements owned for the duration of SQLite calls.</li>
+      <li>Keep borrowed data buffers alive across SQLite calls.</li>
+      <li>Check borrows retained by ExecutorHandle.</li>
+      <li>Check borrows retained by SQLite callbacks.</li>
+      <li>Use SharedPoolAllocator for the SQLite memory runtime.</li>
+    </ul>
+  </description>
+</release>
 <release version="0.1.1" date="2026-11-18">
   <description>
     <ul>

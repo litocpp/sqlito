@@ -132,9 +132,9 @@ TEST(SqliteMemory, ReallocOomPreservesDataAndFailedOpenReleasesLease) {
     EXPECT_EQ(address % 16, rstd::uintptr_t());
     EXPECT_GE(sqlite3_msize(bytes), sqlite3_uint64(87368));
     sqlite_buffer(bytes, usize(1))[usize()] = 79;
-    auto  limit  = sqlite3_hard_heap_limit64(sqlite3_memory_used());
-    auto  before = owner.snapshot();
-    auto* grown  = sqlite3_realloc(bytes, 262144);
+    auto  limit                             = sqlite3_hard_heap_limit64(sqlite3_memory_used());
+    auto  before                            = owner.snapshot();
+    auto* grown                             = sqlite3_realloc(bytes, 262144);
     EXPECT_EQ(grown, nullptr);
     EXPECT_EQ(sqlite_buffer(bytes, usize(1))[usize()], 79);
     EXPECT_EQ(owner.snapshot().adapter.moved_reallocations, before.adapter.moved_reallocations);

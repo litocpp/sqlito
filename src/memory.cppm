@@ -46,7 +46,7 @@ struct MemoryRegistry {
     const MemoryState*        active {};
     Option<Weak<MemoryState>> owner;
 };
-Mutex<MemoryRegistry> memory_registry;
+Mutex<MemoryRegistry>      memory_registry;
 Atomic<const MemoryState*> memory_target { nullptr };
 
 struct MemoryState {
