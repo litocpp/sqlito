@@ -211,9 +211,7 @@ struct Impl<fmt::Debug, sqlito::Error> : ImplBase<sqlito::Error> {
 };
 
 export template<>
-struct Impl<error::Error, sqlito::Error> : DefaultInImpl<error::Error, sqlito::Error> {
-    auto source() const noexcept -> Option<error::ErrorRef> { return None(); }
-};
+struct Impl<error::Error, sqlito::Error> {};
 } // namespace rstd
 
 namespace sqlito
