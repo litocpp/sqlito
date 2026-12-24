@@ -38,7 +38,7 @@ class Error {
               (Callback, (ErrorKind kind; int code; String message; CallbackFailure failure;)))
 
 public:
-    static auto from(ErrorKind kind, int code, String message) -> Error {
+    static auto from(ErrorKind kind, int code, String message) noexcept -> Error {
         switch (kind) {
         case ErrorKind::Database: return Error::Database(code, rstd::move(message));
         case ErrorKind::State: return Error::State(code, rstd::move(message));
@@ -51,13 +51,15 @@ public:
         }
         return Error::State(code, rstd::move(message));
     }
-    static auto with_callback(Error error, CallbackFailure failure) -> Error {
+    static auto with_callback(Error           error,
+                              CallbackFailure failure) noexcept(! rstd::panic_::can_unwind)
+        -> Error {
         auto kind    = error.kind();
         auto code    = error.code();
         auto message = String::make(error.message());
         return Error::Callback(kind, code, rstd::move(message), rstd::move(failure));
     }
-    auto kind() const -> ErrorKind {
+    auto kind() const noexcept -> ErrorKind {
         RSTD_MATCH(*this) {
             RSTD_CASE(Database, code, message) {
                 return ErrorKind::Database;
@@ -89,7 +91,7 @@ public:
         }
         return ErrorKind::State;
     }
-    auto code() const -> int {
+    auto code() const noexcept -> int {
         RSTD_MATCH(*this) {
             RSTD_CASE(Database, code, message) {
                 return code;
@@ -121,7 +123,7 @@ public:
         }
         return 0;
     }
-    auto message() const -> ref<str> {
+    auto message() const noexcept -> ref<str> {
         RSTD_MATCH(*this) {
             RSTD_CASE(Database, code, message) {
                 return message.as_str();
@@ -153,7 +155,7 @@ public:
         }
         return ""_str;
     }
-    auto callback() const -> Option<CallbackFailure> {
+    auto callback() const noexcept(! rstd::panic_::can_unwind) -> Option<CallbackFailure> {
         RSTD_MATCH(*this) {
             RSTD_CASE(Callback, kind, code, message, failure) {
                 return Some(
@@ -216,10 +218,13 @@ struct Impl<error::Error, sqlito::Error> {};
 
 namespace sqlito
 {
-auto error(ErrorKind kind, ref<str> message) -> Error {
+auto error(ErrorKind kind, ref<str> message) noexcept(! rstd::panic_::can_unwind) -> Error {
     return Error::from(kind, 0, String::make(message));
 }
-auto database_error(sqlite3* db, int code) -> Error {
+auto database_error(sqlite3*                db,
+                    int                     code,
+                    Option<CallbackFailure> callback = None()) noexcept(! rstd::panic_::can_unwind)
+    -> Error {
     auto text = [&] {
         [[unsafe]] {
             auto message =
@@ -227,9 +232,11 @@ auto database_error(sqlite3* db, int code) -> Error {
             return message.to_str();
         }
     }();
-    return Error::from((code & 255) == SQLITE_INTERRUPT ? ErrorKind::Cancelled
-                                                        : ErrorKind::Database,
-                       code,
-                       String::make(text.is_ok() ? *text : "SQLite error"_str));
+    auto message = String::make(text.is_ok() ? *text : "SQLite error"_str);
+    auto kind    = (code & 255) == SQLITE_INTERRUPT ? ErrorKind::Cancelled : ErrorKind::Database;
+    if (callback.is_none()) return Error::from(kind, code, rstd::move(message));
+    if (callback->kind == ErrorKind::Cancelled) kind = ErrorKind::Cancelled;
+    return Error::Callback(
+        kind, code, rstd::move(message), rstd::move(callback).unwrap_unchecked());
 }
 } // namespace sqlito

@@ -3,6 +3,21 @@ import sqlito;
 using namespace rstd::prelude;
 using namespace rstd::literals;
 
+static_assert(noexcept(rstd::mtp::declval<sqlito::Connection&>().prepare(
+                  rstd::mtp::declval<ref<str>>())) == ! rstd::panic_::can_unwind);
+static_assert(noexcept(rstd::mtp::declval<sqlito::Transaction&>().prepare(
+                  rstd::mtp::declval<ref<str>>())) == ! rstd::panic_::can_unwind);
+static_assert(noexcept(rstd::mtp::declval<sqlito::Transaction&>().commit()) ==
+              ! rstd::panic_::can_unwind);
+static_assert(noexcept(rstd::mtp::declval<sqlito::Transaction&>().rollback()) ==
+              ! rstd::panic_::can_unwind);
+static_assert(noexcept(rstd::mtp::declval<sqlito::Statement&>().step()) ==
+              ! rstd::panic_::can_unwind);
+static_assert(noexcept(rstd::mtp::declval<sqlito::Statement&>().text(
+                  rstd::mtp::declval<usize>())) == ! rstd::panic_::can_unwind);
+static_assert(noexcept(rstd::mtp::declval<sqlito::Statement&>().reset()) ==
+              ! rstd::panic_::can_unwind);
+
 TEST(Sqlite, IdleTracksOwnedStatementsAcrossMovesAndFtsCaches) {
     auto first  = sqlito::Connection::open(":memory:"_str).unwrap();
     auto second = sqlito::Connection::open(":memory:"_str).unwrap();

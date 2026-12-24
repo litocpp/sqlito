@@ -14,7 +14,7 @@ using Ordering   = rstd::sync::atomic::Ordering;
 
 namespace sqlito
 {
-auto terminated(ref<str> input) -> Result<Vec<char>, Error> {
+auto terminated(ref<str> input) noexcept(! rstd::panic_::can_unwind) -> Result<Vec<char>, Error> {
     auto bytes = Vec<char>::with_capacity(input.len() + usize(1));
     for (auto byte : input.as_bytes()) {
         if (byte == u8()) return Err(error(ErrorKind::Input, "embedded NUL"_str));
@@ -67,10 +67,12 @@ struct CallbackState {
     Option<CallbackFailure> failure;
     bool                    control_allowed {};
 
-    auto cancelled() const -> bool { return cancellation.is_some() && cancellation->cancelled(); }
+    auto cancelled() const noexcept -> bool {
+        return cancellation.is_some() && cancellation->cancelled();
+    }
 };
 
-auto database_error(DatabaseState& db, int code) -> Error;
+auto database_error(DatabaseState& db, int code) noexcept(! rstd::panic_::can_unwind) -> Error;
 struct DatabaseState {
     MemoryLease        memory;
     sqlite3*           handle;
@@ -80,13 +82,13 @@ struct DatabaseState {
     CallbackState      callbacks;
     explicit DatabaseState(OpenedDatabase value)
         : memory(rstd::move(value.memory)), handle(value.handle) {}
-    auto cancelled() const -> bool { return callbacks.cancelled(); }
-    auto valid(unsigned long long token) -> bool {
+    auto cancelled() const noexcept -> bool { return callbacks.cancelled(); }
+    auto valid(unsigned long long token) noexcept -> bool {
         if (! handle || poisoned) return false;
         if (active && sqlite3_get_autocommit(handle)) active = 0;
         return active == token;
     }
-    auto control(const char* sql) -> Result<empty, Error> {
+    auto control(const char* sql) noexcept(! rstd::panic_::can_unwind) -> Result<empty, Error> {
         callbacks.control_allowed = true;
         callbacks.failure         = None();
         int code                  = sqlite3_exec(handle, sql, nullptr, nullptr, nullptr);
@@ -119,7 +121,8 @@ private:
     rstd::sync::Mutex<Gate> gate;
     rstd::sync::Condvar     gate_changed;
 
-    auto acquire(bool wait) const -> Option<Box<DatabaseState>> {
+    auto acquire(bool wait) const noexcept(! rstd::panic_::can_unwind)
+        -> Option<Box<DatabaseState>> {
         auto entry = gate.lock().unwrap();
         if (wait)
             gate_changed.wait_while(entry, [](const Gate& value) {
@@ -163,7 +166,7 @@ public:
     }
 
 private:
-    auto drain(Box<DatabaseState> owner) const -> bool {
+    auto drain(Box<DatabaseState> owner) const noexcept(! rstd::panic_::can_unwind) -> bool {
         auto& db          = *owner;
         bool  rolled_back = false;
         for (;;) {
@@ -212,13 +215,8 @@ private:
         }
     }
 };
-auto database_error(DatabaseState& db, int code) -> Error {
-    auto result   = database_error(db.handle, code);
-    auto callback = db.callbacks.failure.take();
-    if (callback.is_none()) return result;
-    if (callback->kind == ErrorKind::Cancelled)
-        result = Error::from(ErrorKind::Cancelled, result.code(), String::make(result.message()));
-    return Error::with_callback(rstd::move(result), rstd::move(callback).unwrap());
+auto database_error(DatabaseState& db, int code) noexcept(! rstd::panic_::can_unwind) -> Error {
+    return database_error(db.handle, code, db.callbacks.failure.take());
 }
 struct DatabaseCall {
 private:
@@ -226,28 +224,32 @@ private:
     Option<Box<DatabaseState>> state_;
 
 public:
-    explicit DatabaseCall(const Arc<Database>& owner, bool wait = false)
+    explicit DatabaseCall(const Arc<Database>& owner,
+                          bool                 wait = false) noexcept(! rstd::panic_::can_unwind)
         : owner_(owner.clone()), state_(owner_->acquire(wait)) {}
     DatabaseCall(const DatabaseCall&)                    = delete;
     auto operator=(const DatabaseCall&) -> DatabaseCall& = delete;
 
-    auto entered() const -> bool { return state_.is_some(); }
-    auto state() [[clang::lifetimebound]] -> DatabaseState& { return **state_; }
-    auto operator->() [[clang::lifetimebound]] -> DatabaseState* { return &state(); }
+    auto entered() const noexcept -> bool { return state_.is_some(); }
+    auto state() noexcept [[clang::lifetimebound]] -> DatabaseState& { return **state_; }
+    auto operator->() noexcept [[clang::lifetimebound]] -> DatabaseState* { return &state(); }
     auto rollback_pending() -> bool {
         auto& db   = state();
         auto  gate = owner_->gate.lock().unwrap();
         if (db.active && sqlite3_get_autocommit(db.handle)) db.active = 0;
         return db.active && gate->pending_rollback == db.active;
     }
-    auto finish() -> bool {
+    auto finish() noexcept(! rstd::panic_::can_unwind) -> bool {
         if (! entered()) return false;
         return owner_->drain(state_.take().unwrap());
     }
     ~DatabaseCall() { (void)finish(); }
 };
 template<class T>
-auto complete(DatabaseCall& call, Result<T, Error> value) -> Result<T, Error> {
+auto complete(DatabaseCall&    call,
+              Result<T, Error> value) noexcept(! rstd::panic_::can_unwind &&
+                                               rstd::mtp::noex_move_v<Result<T, Error>>)
+    -> Result<T, Error> {
     if (value.is_err()) return rstd::move(value);
     if (call.finish())
         return Err(error(ErrorKind::State, "transaction released during operation"_str));
@@ -574,7 +576,7 @@ auto Connection::enter_run(const Cancellation& cancel) -> Result<RunScope, Error
         sqlite3_progress_handler(
             call->handle,
             1000,
-            [](void* context) {
+            [](void* context) noexcept {
                 const auto& callbacks = sqlite_context<const CallbackState>(context);
                 return ! callbacks.control_allowed && callbacks.cancelled() ? 1 : 0;
             },
@@ -740,12 +742,13 @@ auto Blob::close() -> Result<empty, Error> {
 Statement::Statement(Arc<Database>      db,
                      sqlite3_stmt*      stmt,
                      Box<StatementNode> node,
-                     unsigned long long token)
+                     unsigned long long token) noexcept(! rstd::panic_::can_unwind)
     : database_(rstd::move(db)), handle_(stmt), node_(Some(rstd::move(node))), token_(token) {
     for (int i = 0; i < sqlite3_bind_parameter_count(stmt); ++i) bound_.push(false);
 }
 
-auto Statement::binding(DatabaseState& db, usize index) -> Result<int, Error> {
+auto Statement::binding(DatabaseState& db, usize index) noexcept(! rstd::panic_::can_unwind)
+    -> Result<int, Error> {
     if (! handle_ || ! db.valid(token_) || state_ != State::Ready)
         return Err(error(ErrorKind::State, "statement is not ready to bind"_str));
     if (index == usize() || index > bound_.len())
@@ -753,13 +756,16 @@ auto Statement::binding(DatabaseState& db, usize index) -> Result<int, Error> {
     return Ok(int(index.to_primitive()));
 }
 
-auto Statement::bound(const DatabaseState& db, usize index, int code) -> Result<empty, Error> {
+auto Statement::bound(const DatabaseState& db,
+                      usize                index,
+                      int code) noexcept(! rstd::panic_::can_unwind) -> Result<empty, Error> {
     if (code != SQLITE_OK) return Err(database_error(db.handle, code));
     bound_[index - usize(1)] = true;
     return Ok(empty {});
 }
 
-auto Statement::column(DatabaseState& db, usize index) -> Result<int, Error> {
+auto Statement::column(DatabaseState& db, usize index) noexcept(! rstd::panic_::can_unwind)
+    -> Result<int, Error> {
     if (! handle_ || ! db.valid(token_) || state_ != State::Row)
         return Err(error(ErrorKind::State, "no current row"_str));
     if (index >= usize(sqlite3_column_count(handle_)))
@@ -793,7 +799,8 @@ Statement::~Statement() {
     if (node_) database_->release_statement(node_.take().unwrap());
 }
 
-auto Statement::bind(usize index, i64 value) -> Result<empty, Error> {
+auto Statement::bind(usize index, i64 value) noexcept(! rstd::panic_::can_unwind)
+    -> Result<empty, Error> {
     if (! database_) return Err(error(ErrorKind::State, "statement is unavailable"_str));
     DatabaseCall call(database_);
     if (! call.entered()) return Err(error(ErrorKind::State, "connection is occupied"_str));
@@ -802,7 +809,8 @@ auto Statement::bind(usize index, i64 value) -> Result<empty, Error> {
         call, bound(call.state(), index, sqlite3_bind_int64(handle_, slot, value.to_primitive())));
 }
 
-auto Statement::bind(usize index, double value) -> Result<empty, Error> {
+auto Statement::bind(usize index, double value) noexcept(! rstd::panic_::can_unwind)
+    -> Result<empty, Error> {
     if (! database_) return Err(error(ErrorKind::State, "statement is unavailable"_str));
     DatabaseCall call(database_);
     if (! call.entered()) return Err(error(ErrorKind::State, "connection is occupied"_str));
@@ -810,7 +818,8 @@ auto Statement::bind(usize index, double value) -> Result<empty, Error> {
     return complete(call, bound(call.state(), index, sqlite3_bind_double(handle_, slot, value)));
 }
 
-auto Statement::bind_text(usize index, ref<str> value) -> Result<empty, Error> {
+auto Statement::bind_text(usize index, ref<str> value) noexcept(! rstd::panic_::can_unwind)
+    -> Result<empty, Error> {
     if (! database_) return Err(error(ErrorKind::State, "statement is unavailable"_str));
     DatabaseCall call(database_);
     if (! call.entered()) return Err(error(ErrorKind::State, "connection is occupied"_str));
@@ -825,7 +834,8 @@ auto Statement::bind_text(usize index, ref<str> value) -> Result<empty, Error> {
                 handle_, slot, ptr, value.len().to_primitive(), sqlite_transient(), SQLITE_UTF8)));
 }
 
-auto Statement::bind_blob(usize index, slice<u8> value) -> Result<empty, Error> {
+auto Statement::bind_blob(usize index, slice<u8> value) noexcept(! rstd::panic_::can_unwind)
+    -> Result<empty, Error> {
     if (! database_) return Err(error(ErrorKind::State, "statement is unavailable"_str));
     DatabaseCall call(database_);
     if (! call.entered()) return Err(error(ErrorKind::State, "connection is occupied"_str));
@@ -839,7 +849,8 @@ auto Statement::bind_blob(usize index, slice<u8> value) -> Result<empty, Error> 
                               handle_, slot, ptr, value.len().to_primitive(), sqlite_transient())));
 }
 
-auto Statement::bind_null(usize index) -> Result<empty, Error> {
+auto Statement::bind_null(usize index) noexcept(! rstd::panic_::can_unwind)
+    -> Result<empty, Error> {
     if (! database_) return Err(error(ErrorKind::State, "statement is unavailable"_str));
     DatabaseCall call(database_);
     if (! call.entered()) return Err(error(ErrorKind::State, "connection is occupied"_str));
@@ -847,7 +858,7 @@ auto Statement::bind_null(usize index) -> Result<empty, Error> {
     return complete(call, bound(call.state(), index, sqlite3_bind_null(handle_, slot)));
 }
 
-auto Statement::step() -> Result<Step, Error> {
+auto Statement::step() noexcept(! rstd::panic_::can_unwind) -> Result<Step, Error> {
     if (! database_) return Err(error(ErrorKind::State, "statement is unavailable"_str));
     DatabaseCall call(database_);
     if (! call.entered()) return Err(error(ErrorKind::State, "connection is occupied"_str));
@@ -877,7 +888,7 @@ auto Statement::step() -> Result<Step, Error> {
     return Err(error(ErrorKind::State, "unexpected SQLite step result"_str));
 }
 
-auto Statement::reset() -> Result<empty, Error> {
+auto Statement::reset() noexcept(! rstd::panic_::can_unwind) -> Result<empty, Error> {
     if (! database_) return Err(error(ErrorKind::State, "statement is unavailable"_str));
     DatabaseCall call(database_);
     if (! call.entered()) return Err(error(ErrorKind::State, "connection is occupied"_str));
@@ -893,7 +904,8 @@ auto Statement::reset() -> Result<empty, Error> {
     return complete(call, Result<empty, Error>(Ok(empty {})));
 }
 
-auto Statement::column_type(usize index) -> Result<ColumnType, Error> {
+auto Statement::column_type(usize index) noexcept(! rstd::panic_::can_unwind)
+    -> Result<ColumnType, Error> {
     if (! database_) return Err(error(ErrorKind::State, "statement is unavailable"_str));
     DatabaseCall call(database_);
     if (! call.entered()) return Err(error(ErrorKind::State, "connection is occupied"_str));
@@ -910,7 +922,8 @@ auto Statement::column_type(usize index) -> Result<ColumnType, Error> {
     return complete(call, Result<ColumnType, Error>(Ok(type)));
 }
 
-auto Statement::integer(usize index) -> Result<Option<i64>, Error> {
+auto Statement::integer(usize index) noexcept(! rstd::panic_::can_unwind)
+    -> Result<Option<i64>, Error> {
     if (! database_) return Err(error(ErrorKind::State, "statement is unavailable"_str));
     DatabaseCall call(database_);
     if (! call.entered()) return Err(error(ErrorKind::State, "connection is occupied"_str));
@@ -923,7 +936,8 @@ auto Statement::integer(usize index) -> Result<Option<i64>, Error> {
                     Result<Option<i64>, Error>(Ok(Some(i64(sqlite3_column_int64(handle_, slot))))));
 }
 
-auto Statement::real(usize index) -> Result<Option<double>, Error> {
+auto Statement::real(usize index) noexcept(! rstd::panic_::can_unwind)
+    -> Result<Option<double>, Error> {
     if (! database_) return Err(error(ErrorKind::State, "statement is unavailable"_str));
     DatabaseCall call(database_);
     if (! call.entered()) return Err(error(ErrorKind::State, "connection is occupied"_str));
@@ -936,7 +950,8 @@ auto Statement::real(usize index) -> Result<Option<double>, Error> {
                     Result<Option<double>, Error>(Ok(Some(sqlite3_column_double(handle_, slot)))));
 }
 
-auto Statement::blob(usize index) -> Result<Option<Vec<u8>>, Error> {
+auto Statement::blob(usize index) noexcept(! rstd::panic_::can_unwind)
+    -> Result<Option<Vec<u8>>, Error> {
     if (! database_) return Err(error(ErrorKind::State, "statement is unavailable"_str));
     DatabaseCall call(database_);
     if (! call.entered()) return Err(error(ErrorKind::State, "connection is occupied"_str));
@@ -958,7 +973,8 @@ auto Statement::blob(usize index) -> Result<Option<Vec<u8>>, Error> {
     return complete(call, Result<Option<Vec<u8>>, Error>(Ok(Some(rstd::move(value)))));
 }
 
-auto Statement::text(usize index) -> Result<Option<String>, Error> {
+auto Statement::text(usize index) noexcept(! rstd::panic_::can_unwind)
+    -> Result<Option<String>, Error> {
     if (! database_) return Err(error(ErrorKind::State, "statement is unavailable"_str));
     DatabaseCall call(database_);
     if (! call.entered()) return Err(error(ErrorKind::State, "connection is occupied"_str));
@@ -991,7 +1007,7 @@ auto Connection::open(ref<str> path, OpenMode mode) -> Result<Connection, Error>
     DatabaseCall call(database);
     int          code = sqlite3_set_authorizer(
         handle,
-        [](void* context, int action, const char*, const char*, const char*, const char*) {
+        [](void* context, int action, const char*, const char*, const char*, const char*) noexcept {
             const auto allowed = sqlite_context<const bool>(context);
             return (action == SQLITE_TRANSACTION || action == SQLITE_SAVEPOINT) && ! allowed
                        ? SQLITE_DENY
@@ -1018,7 +1034,8 @@ auto Connection::close() -> Result<empty, Error> {
     return Ok(empty {});
 }
 
-auto Connection::prepare(ref<str> sql) -> Result<Statement, Error> {
+auto Connection::prepare(ref<str> sql) noexcept(! rstd::panic_::can_unwind)
+    -> Result<Statement, Error> {
     return prepare_owned(database_, sql, 0);
 }
 
@@ -1144,7 +1161,8 @@ auto Connection::cancellation() const -> Option<Cancellation> {
 
 auto Connection::prepare_owned(const Arc<Database>& database_,
                                ref<str>             sql,
-                               unsigned long long   token) -> Result<Statement, Error> {
+                               unsigned long long   token) noexcept(! rstd::panic_::can_unwind)
+    -> Result<Statement, Error> {
     if (! database_) return Err(error(ErrorKind::State, "closed connection"_str));
     DatabaseCall call(database_);
     if (! call.entered()) return Err(error(ErrorKind::State, "connection is occupied"_str));
@@ -1185,11 +1203,12 @@ auto Connection::prepare_owned(const Arc<Database>& database_,
     return Ok(rstd::move(value));
 }
 
-Transaction::Transaction(Arc<Database> db, unsigned long long token)
+Transaction::Transaction(Arc<Database> db, unsigned long long token) noexcept
     : database_(rstd::move(db)), token_(token) {
 }
 
-auto Transaction::finish(DatabaseState& db, const char* sql) -> Result<empty, Error> {
+auto Transaction::finish(DatabaseState& db, const char* sql) noexcept(! rstd::panic_::can_unwind)
+    -> Result<empty, Error> {
     if (! token_ || ! database_ || ! db.valid(token_))
         return Err(error(ErrorKind::State, "transaction is not active"_str));
     auto result = db.control(sql);
@@ -1233,7 +1252,8 @@ auto Transaction::cancellation() const -> Option<Cancellation> {
                                                   : None<Cancellation>();
 }
 
-auto Transaction::prepare(ref<str> sql) -> Result<Statement, Error> {
+auto Transaction::prepare(ref<str> sql) noexcept(! rstd::panic_::can_unwind)
+    -> Result<Statement, Error> {
     if (! token_) return Err(error(ErrorKind::State, "transaction is not active"_str));
     return Connection::prepare_owned(database_, sql, token_);
 }
@@ -1259,7 +1279,7 @@ auto Transaction::last_changes() -> Result<u64, Error> {
                         Ok(u64(static_cast<unsigned long long>(sqlite3_changes64(call->handle))))));
 }
 
-auto Transaction::commit() -> Result<empty, Error> {
+auto Transaction::commit() noexcept(! rstd::panic_::can_unwind) -> Result<empty, Error> {
     if (! database_) return Err(error(ErrorKind::State, "transaction is unavailable"_str));
     DatabaseCall call(database_);
     if (! call.entered()) return Err(error(ErrorKind::State, "connection is occupied"_str));
@@ -1268,7 +1288,7 @@ auto Transaction::commit() -> Result<empty, Error> {
     return finish(call.state(), "COMMIT");
 }
 
-auto Transaction::rollback() -> Result<empty, Error> {
+auto Transaction::rollback() noexcept(! rstd::panic_::can_unwind) -> Result<empty, Error> {
     if (! database_) return Err(error(ErrorKind::State, "transaction is unavailable"_str));
     DatabaseCall call(database_);
     if (! call.entered()) return Err(error(ErrorKind::State, "connection is occupied"_str));
@@ -1280,7 +1300,8 @@ auto Transaction::execute_batch(ref<str> sql) -> Result<empty, Error> {
     return execute_batch_owned(database_, sql, token_);
 }
 
-auto Connection::begin(TransactionMode mode) -> Result<Transaction, Error> {
+auto Connection::begin(TransactionMode mode) noexcept(! rstd::panic_::can_unwind)
+    -> Result<Transaction, Error> {
     if (! database_) return Err(error(ErrorKind::State, "connection is unavailable"_str));
     DatabaseCall call(database_);
     if (! call.entered()) return Err(error(ErrorKind::State, "connection is occupied"_str));

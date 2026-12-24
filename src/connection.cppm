@@ -79,13 +79,15 @@ enum class BlobMode
 };
 class Cancellation {
     Arc<AtomicBool> state_;
-    explicit Cancellation(Arc<AtomicBool> state): state_(rstd::move(state)) {}
+    explicit Cancellation(Arc<AtomicBool> state) noexcept: state_(rstd::move(state)) {}
 
 public:
     static auto make() -> Cancellation { return Cancellation { Arc<AtomicBool>::make(false) }; }
-    auto        clone() const -> Cancellation { return Cancellation { state_.clone() }; }
-    void        cancel() const { state_->store(true, Ordering::Release); }
-    auto        cancelled() const -> bool { return state_->load(Ordering::Acquire); }
+    auto        clone() const noexcept(noexcept(state_.clone())) -> Cancellation {
+        return Cancellation { state_.clone() };
+    }
+    void cancel() const noexcept { state_->store(true, Ordering::Release); }
+    auto cancelled() const noexcept -> bool { return state_->load(Ordering::Acquire); }
 };
 enum class FtsMode
 {
@@ -298,10 +300,13 @@ class Statement {
     Statement(Arc<Database>                    db,
               sqlite3_stmt*                    stmt,
               alloc::boxed::Box<StatementNode> node,
-              unsigned long long               token);
-    auto binding(DatabaseState& db, usize index) -> Result<int, Error>;
-    auto bound(const DatabaseState& db, usize index, int code) -> Result<empty, Error>;
-    auto column(DatabaseState& db, usize index) -> Result<int, Error>;
+              unsigned long long               token) noexcept(! rstd::panic_::can_unwind);
+    auto binding(DatabaseState& db, usize index) noexcept(! rstd::panic_::can_unwind)
+        -> Result<int, Error>;
+    auto bound(const DatabaseState& db, usize index, int code) noexcept(! rstd::panic_::can_unwind)
+        -> Result<empty, Error>;
+    auto column(DatabaseState& db, usize index) noexcept(! rstd::panic_::can_unwind)
+        -> Result<int, Error>;
 
 public:
     Statement(const Statement&)                    = delete;
@@ -309,18 +314,21 @@ public:
     Statement(Statement&& other) noexcept;
     auto operator=(Statement&& other) noexcept -> Statement&;
     ~Statement();
-    auto bind(usize index, i64 value) -> Result<empty, Error>;
-    auto bind(usize index, double value) -> Result<empty, Error>;
-    auto bind_text(usize index, ref<str> value) -> Result<empty, Error>;
-    auto bind_blob(usize index, slice<u8> value) -> Result<empty, Error>;
-    auto bind_null(usize index) -> Result<empty, Error>;
-    auto step() -> Result<Step, Error>;
-    auto reset() -> Result<empty, Error>;
-    auto column_type(usize index) -> Result<ColumnType, Error>;
-    auto integer(usize index) -> Result<Option<i64>, Error>;
-    auto real(usize index) -> Result<Option<double>, Error>;
-    auto blob(usize index) -> Result<Option<Vec<u8>>, Error>;
-    auto text(usize index) -> Result<Option<String>, Error>;
+    auto bind(usize index, i64 value) noexcept(! rstd::panic_::can_unwind) -> Result<empty, Error>;
+    auto bind(usize index, double value) noexcept(! rstd::panic_::can_unwind)
+        -> Result<empty, Error>;
+    auto bind_text(usize index, ref<str> value) noexcept(! rstd::panic_::can_unwind)
+        -> Result<empty, Error>;
+    auto bind_blob(usize index, slice<u8> value) noexcept(! rstd::panic_::can_unwind)
+        -> Result<empty, Error>;
+    auto bind_null(usize index) noexcept(! rstd::panic_::can_unwind) -> Result<empty, Error>;
+    auto step() noexcept(! rstd::panic_::can_unwind) -> Result<Step, Error>;
+    auto reset() noexcept(! rstd::panic_::can_unwind) -> Result<empty, Error>;
+    auto column_type(usize index) noexcept(! rstd::panic_::can_unwind) -> Result<ColumnType, Error>;
+    auto integer(usize index) noexcept(! rstd::panic_::can_unwind) -> Result<Option<i64>, Error>;
+    auto real(usize index) noexcept(! rstd::panic_::can_unwind) -> Result<Option<double>, Error>;
+    auto blob(usize index) noexcept(! rstd::panic_::can_unwind) -> Result<Option<Vec<u8>>, Error>;
+    auto text(usize index) noexcept(! rstd::panic_::can_unwind) -> Result<Option<String>, Error>;
 };
 
 } // namespace sqlito
@@ -351,7 +359,7 @@ public:
     static auto open(ref<str> path, OpenMode mode = OpenMode::ReadWriteCreate)
         -> Result<Connection, Error>;
     auto close() -> Result<empty, Error>;
-    auto prepare(ref<str> sql) -> Result<Statement, Error>;
+    auto prepare(ref<str> sql) noexcept(! rstd::panic_::can_unwind) -> Result<Statement, Error>;
     // Close all blobs before begin/close. A Blob can outlive this Connection object.
     auto open_blob(ref<str> schema,
                    ref<str> table,
@@ -378,7 +386,9 @@ public:
     // Batches are not implicitly atomic; use a Transaction when all statements must commit together.
     auto execute_batch(ref<str> sql) -> Result<empty, Error>;
     auto idle() -> bool;
-    auto begin(TransactionMode mode = TransactionMode::Deferred) -> Result<Transaction, Error>;
+    auto
+    begin(TransactionMode mode = TransactionMode::Deferred) noexcept(! rstd::panic_::can_unwind)
+        -> Result<Transaction, Error>;
 
     // A snapshot observes the current run without retaining the connection.
     auto cancellation() const -> Option<Cancellation>;
@@ -395,15 +405,17 @@ public:
 private:
     static auto prepare_owned(const Arc<Database>& database_,
                               ref<str>             sql,
-                              unsigned long long   token) -> Result<Statement, Error>;
+                              unsigned long long   token) noexcept(! rstd::panic_::can_unwind)
+        -> Result<Statement, Error>;
 };
 
 class Transaction {
     friend class Connection;
     Arc<Database>      database_;
     unsigned long long token_ {};
-    Transaction(Arc<Database> db, unsigned long long token);
-    auto finish(DatabaseState& db, const char* sql) -> Result<empty, Error>;
+    Transaction(Arc<Database> db, unsigned long long token) noexcept;
+    auto finish(DatabaseState& db, const char* sql) noexcept(! rstd::panic_::can_unwind)
+        -> Result<empty, Error>;
     void release();
 
 public:
@@ -413,7 +425,7 @@ public:
     auto operator=(Transaction&& other) -> Transaction&;
     ~Transaction();
     auto cancellation() const -> Option<Cancellation>;
-    auto prepare(ref<str> sql) -> Result<Statement, Error>;
+    auto prepare(ref<str> sql) noexcept(! rstd::panic_::can_unwind) -> Result<Statement, Error>;
     // Close before commit. Rollback/drop invalidate I/O, but close remains available.
     auto open_blob(ref<str> schema,
                    ref<str> table,
@@ -422,8 +434,8 @@ public:
                    BlobMode mode = BlobMode::ReadOnly) -> Result<Blob, Error>;
     // Same connection-local counter and timing requirements as Connection::last_changes().
     auto last_changes() -> Result<u64, Error>;
-    auto commit() -> Result<empty, Error>;
-    auto rollback() -> Result<empty, Error>;
+    auto commit() noexcept(! rstd::panic_::can_unwind) -> Result<empty, Error>;
+    auto rollback() noexcept(! rstd::panic_::can_unwind) -> Result<empty, Error>;
     auto execute_batch(ref<str> sql) -> Result<empty, Error>;
 };
 
